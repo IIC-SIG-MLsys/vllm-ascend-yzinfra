@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Framework-side V4.1 cache placements within a shared allocation."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
 
 import torch
@@ -199,8 +199,18 @@ class CachePageComponent:
     tokens_per_state: int
 
 
-def cache_page_components(layer_name, spec, cache, num_blocks):
-    """Describe registered cache views with scheduler block IDs on axis zero."""
+@dataclass(frozen=True)
+class CachePageSpec:
+    """Layout of one transferable component, independent of stage and allocator."""
+
+    layer: int
+    role: str
+    dtype: torch.dtype
+    shape: tuple[int, int, int]
+    tokens_per_state: int
+
+
+def _page_specs(layer_name, spec):
     if isinstance(spec, CircularBufferSpec):
         roles = ("c2_ring",)
     elif isinstance(spec, AscendSlidingWindowMLASpec):
@@ -217,18 +227,40 @@ def cache_page_components(layer_name, spec, cache, num_blocks):
     else:
         raise ValueError(f"Unsupported V4.1 cache spec for {layer_name}: {type(spec).__name__}")
 
-    tensors = cache if isinstance(cache, (list, tuple)) else (cache,)
-    components = []
-    for index, (role, tensor) in enumerate(zip(roles, tensors, strict=True)):
+    pages = []
+    for role in roles:
+        layer = _draft_layer_number(layer_name) if role == "draft_swa" else _layer_number(layer_name)
         dtype = spec.scale_dtype if role == "index_scale" else spec.dtype
         width = spec.scale_dim if role == "index_scale" else spec.head_size
-        shape = (num_blocks, spec.num_states, spec.num_kv_heads, width)
+        pages.append(
+            CachePageSpec(
+                layer, role, dtype, (spec.num_states, spec.num_kv_heads, width), getattr(spec, "tokens_per_state", 1)
+            )
+        )
+    return tuple(pages)
+
+
+def cache_group_page_specs(group):
+    """Full component inventory, including layers on other pipeline stages."""
+    if hasattr(group, "global_pages"):
+        return group.global_pages
+    if getattr(group, "unprojected_specs", ()):
+        raise ValueError("Projected V4.1 group is missing its global component inventory")
+    return tuple(page for name, spec in _specs_from_groups([group]).items() for page in _page_specs(name, spec))
+
+
+def cache_page_components(layer_name, spec, cache, num_blocks):
+    """Describe registered cache views with scheduler block IDs on axis zero."""
+    tensors = cache if isinstance(cache, (list, tuple)) else (cache,)
+    components = []
+    for index, (page, tensor) in enumerate(zip(_page_specs(layer_name, spec), tensors, strict=True)):
+        dtype = page.dtype
+        shape = (num_blocks, *page.shape)
         if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype or tuple(tensor.shape) != shape:
             raise ValueError(f"V4.1 {layer_name} component {index} requires {shape} in {dtype}")
         if num_blocks <= 0 or not tensor[0].is_contiguous() or tensor.stride(0) < tensor[0].numel():
             raise ValueError(f"V4.1 {layer_name} component {index} has overlapping or strided page contents")
-        layer = _draft_layer_number(layer_name) if role == "draft_swa" else _layer_number(layer_name)
-        components.append(CachePageComponent(layer, role, tensor, getattr(spec, "tokens_per_state", 1)))
+        components.append(CachePageComponent(page.layer, page.role, tensor, page.tokens_per_state))
     return tuple(components)
 
 
@@ -335,11 +367,23 @@ def group_cache_specs(specs):
     return [UniformTypeKVCacheSpecs.from_specs(group) for group in _group_layer_specs(specs)]
 
 
+if not vllm_version_is("0.34.0"):
+
+    @dataclass(slots=True)
+    class _V41CacheGroup(KVCacheGroup):
+        # vLLM projects kv_cache_specs per PP stage and builds the scheduler
+        # from one projected worker. Keep the global logical identities.
+        global_pages: tuple[CachePageSpec, ...] = field(default=(), kw_only=True)
+
+
 def group_layer_configs(layer_configs):
     """Reuse the V4.1 slot topology with native block-table groups."""
     specs = {name: config.spec for name, config in layer_configs.items()}
     return [
-        KVCacheGroup.from_layers({name: replace(layer_configs[name], spec=spec) for name, spec in group.items()})
+        _V41CacheGroup.from_layers(
+            {name: replace(layer_configs[name], spec=spec) for name, spec in group.items()},
+            global_pages=tuple(page for name, spec in group.items() for page in _page_specs(name, spec)),
+        )
         for group in _group_layer_specs(specs)
         if group
     ]

@@ -53,12 +53,14 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
+    cache_group_page_specs,
     cache_group_recovery,
     cache_page_components,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     get_layer_tuples,
     group_cache_specs,
+    group_layer_configs,
     is_deepseek_v41_cache,
     make_cache_groups,
     make_folded_index_cache_spec,
@@ -94,6 +96,29 @@ def test_page_components_keep_allocator_views_and_global_identities():
         (2, "index_scale"),
         (2, "c2_ring"),
     } <= identities
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Native PP group projection")
+def test_persistent_prefix_inventory_survives_empty_pipeline_projection():
+    config = make_cache_config(3, draft_layers=3)
+    layouts = {name: spec for g in config.kv_cache_groups for name, spec in get_group_layer_layouts(g).items()}
+    native = group_layer_configs(make_layer_cache_configs(layouts))
+    _, caches = allocate_cache_views(config)
+    projected = kv_cache_planning._project_kv_cache_groups_to_worker(native, {})
+    config.kv_cache_groups = projected
+    scheduler = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    for source, empty in zip(native, scheduler.kv_cache_groups, strict=True):
+        assert not empty.layer_names
+        pages = cache_group_page_specs(empty)
+        assert pages == cache_group_page_specs(source)
+        tensors = [
+            c
+            for name, spec in source.kv_cache_specs.items()
+            for c in cache_page_components(name, spec, caches[name], 3)
+        ]
+        assert [(p.layer, p.role, p.dtype, p.shape, p.tokens_per_state) for p in pages] == [
+            (c.layer, c.role, c.tensor.dtype, tuple(c.tensor.shape[1:]), c.tokens_per_state) for c in tensors
+        ]
 
 
 def test_group_recovery_matches_the_scheduler_and_worker_views():
