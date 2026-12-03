@@ -52,6 +52,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
+    cache_page_components,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     get_layer_tuples,
@@ -67,6 +68,39 @@ from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
+
+
+def test_page_components_keep_allocator_views_and_global_identities():
+    config = make_cache_config(3, draft_layers=3)
+    _, caches = allocate_cache_views(config)
+    identities = set()
+    for group in config.kv_cache_groups:
+        for name, spec in get_group_layer_layouts(group).items():
+            native = caches[name]
+            tensors = native if isinstance(native, (tuple, list)) else (native,)
+            for component, tensor in zip(cache_page_components(name, spec, native, 3), tensors, strict=True):
+                assert component.tensor is tensor
+                assert component.tensor.stride(0) >= tensor[0].numel()
+                identity = (component.layer, component.role)
+                assert identity not in identities
+                identities.add(identity)
+    assert {
+        (0, "swa"),
+        (0, "draft_swa"),
+        (2, "long_kv"),
+        (2, "index_k"),
+        (2, "index_scale"),
+        (2, "c2_ring"),
+    } <= identities
+
+
+def test_page_components_reject_overlapping_native_pages():
+    spec = make_swa_cache_spec(
+        block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="bfloat16"
+    )
+    cache = torch.empty((1, spec.num_states, spec.num_kv_heads, spec.head_size), dtype=spec.dtype)
+    with pytest.raises(ValueError, match="overlapping"):
+        cache_page_components("model.layers.2.self_attn.swa_cache", spec, cache.expand(3, -1, -1, -1), 3)
 
 
 def _planner_groups(groups):

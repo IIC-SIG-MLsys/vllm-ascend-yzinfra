@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Framework-side V4.1 cache placements within a shared allocation."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import chain, zip_longest
 
 import torch
@@ -146,8 +146,51 @@ def is_deepseek_v41_cache(specs_or_groups):
     return any(getattr(spec, "model_version", None) == "deepseek_v41" for spec in specs)
 
 
+@dataclass(frozen=True)
+class CachePageComponent:
+    """One page-local tensor consumed by the V4.1 attention kernels."""
+
+    layer: int
+    role: str
+    tensor: torch.Tensor
+    tokens_per_state: int
+
+
+def cache_page_components(layer_name, spec, cache, num_blocks):
+    """Describe registered cache views with scheduler block IDs on axis zero."""
+    if isinstance(spec, CircularBufferSpec):
+        roles = ("c2_ring",)
+    elif isinstance(spec, AscendSlidingWindowMLASpec):
+        roles = ("draft_swa" if ".mtp." in f".{layer_name}" else "swa",)
+    elif isinstance(spec, AscendMLAAttentionSpec):
+        if layer_name.endswith(".indexer.k_cache_folded"):
+            roles = ("folded_index",)
+        elif layer_name.endswith(".indexer.k_cache"):
+            roles = ("index_k", "index_scale")
+        elif layer_name.endswith(".long_kv_cache"):
+            roles = ("long_kv",)
+        else:
+            raise ValueError(f"Unknown V4.1 MLA cache {layer_name}")
+    else:
+        raise ValueError(f"Unsupported V4.1 cache spec for {layer_name}: {type(spec).__name__}")
+
+    tensors = cache if isinstance(cache, (list, tuple)) else (cache,)
+    components = []
+    for index, (role, tensor) in enumerate(zip(roles, tensors, strict=True)):
+        dtype = spec.scale_dtype if role == "index_scale" else spec.dtype
+        width = spec.scale_dim if role == "index_scale" else spec.head_size
+        shape = (num_blocks, spec.num_states, spec.num_kv_heads, width)
+        if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype or tuple(tensor.shape) != shape:
+            raise ValueError(f"V4.1 {layer_name} component {index} requires {shape} in {dtype}")
+        if num_blocks <= 0 or not tensor[0].is_contiguous() or tensor.stride(0) < tensor[0].numel():
+            raise ValueError(f"V4.1 {layer_name} component {index} has overlapping or strided page contents")
+        layer = _draft_layer_number(layer_name) if role == "draft_swa" else _layer_number(layer_name)
+        components.append(CachePageComponent(layer, role, tensor, getattr(spec, "tokens_per_state", 1)))
+    return tuple(components)
+
+
 def _layer_number(name):
-    return int(name.rsplit(".layers.", 1)[1].split(".", 1)[0])
+    return int(("." + name).rsplit(".layers.", 1)[1].split(".", 1)[0])
 
 
 def _draft_layer_number(name):
