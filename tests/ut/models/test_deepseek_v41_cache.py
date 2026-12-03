@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
@@ -52,6 +53,9 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
+    cache_group_page_specs,
+    cache_group_recovery,
+    cache_page_components,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     get_layer_tuples,
@@ -67,6 +71,110 @@ from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
+
+
+def test_page_components_keep_allocator_views_and_global_identities():
+    config = make_cache_config(3, draft_layers=3)
+    _, caches = allocate_cache_views(config)
+    identities = set()
+    for group in config.kv_cache_groups:
+        for name, spec in get_group_layer_layouts(group).items():
+            native = caches[name]
+            tensors = native if isinstance(native, (tuple, list)) else (native,)
+            for component, tensor in zip(cache_page_components(name, spec, native, 3), tensors, strict=True):
+                assert component.tensor is tensor
+                assert component.tensor.stride(0) >= tensor[0].numel()
+                identity = (component.layer, component.role)
+                assert identity not in identities
+                identities.add(identity)
+    assert {
+        (0, "swa"),
+        (0, "draft_swa"),
+        (2, "long_kv"),
+        (2, "index_k"),
+        (2, "index_scale"),
+        (2, "c2_ring"),
+    } <= identities
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Native PP group projection")
+@pytest.mark.parametrize("dspark", [False, True])
+def test_persistent_prefix_inventory_survives_empty_pipeline_projection(dspark):
+    config = make_cache_config(3, draft_layers=3)
+    layouts = {name: spec for g in config.kv_cache_groups for name, spec in get_group_layer_layouts(g).items()}
+    layers = {
+        name: replace(layer, is_draft=".mtp." in f".{name}")
+        for name, layer in make_layer_cache_configs(layouts).items()
+    }
+    runtime = SimpleNamespace(speculative_config=SimpleNamespace(method="dspark") if dspark else None)
+    native = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
+    _, caches = allocate_cache_views(config)
+    projected = kv_cache_planning._project_kv_cache_groups_to_worker(native, {})
+    config.kv_cache_groups = projected
+    scheduler = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    for source, empty in zip(native, scheduler.kv_cache_groups, strict=True):
+        assert not empty.layer_names
+        if dspark:
+            assert empty.draft_prefix_only == all(layers[name].is_draft for name in source.layer_names)
+            assert empty.resident_context == any(
+                isinstance(spec, AscendMLAAttentionSpec) and not spec.store_on_host
+                for spec in source.kv_cache_specs.values()
+            )
+        pages = cache_group_page_specs(empty)
+        assert pages == cache_group_page_specs(source)
+        tensors = [
+            c
+            for name, spec in source.kv_cache_specs.items()
+            for c in cache_page_components(name, spec, caches[name], 3)
+        ]
+        assert [(p.layer, p.role, p.dtype, p.shape, p.tokens_per_state) for p in pages] == [
+            (c.layer, c.role, c.tensor.dtype, tuple(c.tensor.shape[1:]), c.tokens_per_state) for c in tensors
+        ]
+
+
+def test_group_recovery_matches_the_scheduler_and_worker_views():
+    config = make_cache_config(3, draft_layers=3)
+    worker = _planner_groups(config.kv_cache_groups)
+    config.kv_cache_groups = worker
+    scheduler = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    for src, dst in zip(worker, scheduler.kv_cache_groups, strict=True):
+        policy = cache_group_recovery(dst)
+        assert policy == cache_group_recovery(src)
+        for spec in get_group_layer_layouts(src).values():
+            assert policy.circular == isinstance(spec, CircularBufferSpec)
+            if isinstance(spec, AscendSlidingWindowMLASpec):
+                assert policy.window_tokens == spec.sliding_window + getattr(spec, "extra_retained_tokens", 0)
+            else:
+                assert policy.window_tokens is None
+            assert policy.reuse_local_prefix == (not policy.circular and getattr(spec, "prefix_cacheable", True))
+
+
+def test_group_recovery_restores_non_cacheable_window_and_speculative_history():
+    spec = make_swa_cache_spec(
+        block_size=64, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="bfloat16", bounded_replay=True
+    )
+    if not hasattr(spec, "extra_retained_tokens"):
+        pytest.skip("This vLLM lane has no extra retained SWA tokens")
+    group = SimpleNamespace(distinct_specs=(replace(spec, extra_retained_tokens=4),))
+    policy = cache_group_recovery(group)
+    assert policy.window_tokens == 132
+    assert not policy.reuse_local_prefix
+    group.sliding_window_reach = 135
+    group.prefix_cacheable = True
+    projected = cache_group_recovery(group)
+    assert projected.window_tokens == 136 and projected.reuse_local_prefix
+    group.enable_kv_transfer = False
+    with pytest.raises(ValueError, match="transferable"):
+        cache_group_recovery(group)
+
+
+def test_page_components_reject_overlapping_native_pages():
+    spec = make_swa_cache_spec(
+        block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="bfloat16"
+    )
+    cache = torch.empty((1, spec.num_states, spec.num_kv_heads, spec.head_size), dtype=spec.dtype)
+    with pytest.raises(ValueError, match="overlapping"):
+        cache_page_components("model.layers.2.self_attn.swa_cache", spec, cache.expand(3, -1, -1, -1), 3)
 
 
 def _planner_groups(groups):
@@ -1297,6 +1405,25 @@ def test_compressor_chunk_boundary_matches_vector_reference(config, chunks):
         start += size
     torch.testing.assert_close(torch.cat(actual), expected)
     torch.testing.assert_close(state[4, 6, :8], compressor.wkv(x[-1:].float())[0])
+
+
+@pytest.mark.parametrize("boundary", [64, 128])
+@torch.inference_mode()
+def test_c2_prefix_resume_uses_a_fresh_ring_at_an_aligned_boundary(config, boundary):
+    torch.manual_seed(11)
+    compressor = DeepseekV41Compressor(config, 2)
+    x = torch.randn(boundary + 9, 16, dtype=torch.bfloat16)
+    original = torch.zeros(3, STATE_RING_ROWS, compressor.width * 2)
+    restored = torch.zeros_like(original)
+    compressor_ratio2_reference(compressor, x[:boundary], 0, original, [1])
+    start = boundary
+    # The first odd-length chunk seeds a new residual for the next forward.
+    for length in (3, 1, 5):
+        chunk = x[start : start + length]
+        expected = compressor_ratio2_reference(compressor, chunk, start, original, [1])
+        actual = compressor_ratio2_reference(compressor, chunk, start, restored, [2])
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        start += length
 
 
 @pytest.mark.parametrize(

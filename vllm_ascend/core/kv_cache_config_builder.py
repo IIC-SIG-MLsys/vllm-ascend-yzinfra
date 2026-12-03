@@ -11,7 +11,7 @@ no longer needs a monkey patch for these decisions.
 
 from collections import defaultdict
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import fields, replace
 
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
@@ -92,11 +92,7 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    @dataclass
-    class _DSparkKVCacheGroup(KVCacheGroup):
-        # Keep global ownership when Core projects the group onto a PP rank.
-        draft_prefix_only: bool = field(default=False, compare=False)
-        resident_context: bool = field(default=False, compare=False)
+    from vllm_ascend.core.kv_cache_compat import DSparkKVCacheGroup
 
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
@@ -355,14 +351,18 @@ def _annotate_dspark_groups(groups, layer_configs):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import resident_mla_context_group_ids
 
     resident_groups = set(resident_mla_context_group_ids(groups))
-    return [
-        _DSparkKVCacheGroup(
-            **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
-            draft_prefix_only=all(layer_configs[name].is_draft for name in group.layer_names),
-            resident_context=i in resident_groups,
+    annotated = []
+    for i, group in enumerate(groups):
+        if not isinstance(group, DSparkKVCacheGroup):
+            group = DSparkKVCacheGroup(**{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)})
+        annotated.append(
+            replace(
+                group,
+                draft_prefix_only=all(layer_configs[name].is_draft for name in group.layer_names),
+                resident_context=i in resident_groups,
+            )
         )
-        for i, group in enumerate(groups)
-    ]
+    return annotated
 
 
 def _get_native_replicated_draft_pools(groups):
