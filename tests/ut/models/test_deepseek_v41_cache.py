@@ -60,7 +60,6 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_pool_bytes_per_block,
     get_layer_tuples,
     group_cache_specs,
-    group_layer_configs,
     is_deepseek_v41_cache,
     make_cache_groups,
     make_folded_index_cache_spec,
@@ -99,16 +98,28 @@ def test_page_components_keep_allocator_views_and_global_identities():
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Native PP group projection")
-def test_persistent_prefix_inventory_survives_empty_pipeline_projection():
+@pytest.mark.parametrize("dspark", [False, True])
+def test_persistent_prefix_inventory_survives_empty_pipeline_projection(dspark):
     config = make_cache_config(3, draft_layers=3)
     layouts = {name: spec for g in config.kv_cache_groups for name, spec in get_group_layer_layouts(g).items()}
-    native = group_layer_configs(make_layer_cache_configs(layouts))
+    layers = {
+        name: replace(layer, is_draft=".mtp." in f".{name}")
+        for name, layer in make_layer_cache_configs(layouts).items()
+    }
+    runtime = SimpleNamespace(speculative_config=SimpleNamespace(method="dspark") if dspark else None)
+    native = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
     _, caches = allocate_cache_views(config)
     projected = kv_cache_planning._project_kv_cache_groups_to_worker(native, {})
     config.kv_cache_groups = projected
     scheduler = kv_cache_utils.generate_scheduler_kv_cache_config([config])
     for source, empty in zip(native, scheduler.kv_cache_groups, strict=True):
         assert not empty.layer_names
+        if dspark:
+            assert empty.draft_prefix_only == all(layers[name].is_draft for name in source.layer_names)
+            assert empty.resident_context == any(
+                isinstance(spec, AscendMLAAttentionSpec) and not spec.store_on_host
+                for spec in source.kv_cache_specs.values()
+            )
         pages = cache_group_page_specs(empty)
         assert pages == cache_group_page_specs(source)
         tensors = [

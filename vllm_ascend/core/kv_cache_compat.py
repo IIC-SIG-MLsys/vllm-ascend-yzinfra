@@ -49,6 +49,12 @@ if not TYPE_CHECKING and vllm_version_is("0.34.0"):
     LegacyMLAAttentionSpec = kvi.MLAAttentionSpec
 else:
 
+    @dataclass(slots=True)
+    class DSparkKVCacheGroup(kvi.KVCacheGroup):
+        # Core projects these global roles onto every PP stage.
+        draft_prefix_only: bool = field(default=False, compare=False)
+        resident_context: bool = field(default=False, compare=False)
+
     @dataclass(frozen=True, kw_only=True)
     class LegacyMambaSpec(kvi.MambaSpec):
         mamba_cache_mode: str = "none"

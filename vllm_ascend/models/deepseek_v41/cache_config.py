@@ -33,6 +33,8 @@ from vllm_ascend.utils import vllm_version_is
 if not vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
+    from vllm_ascend.core.kv_cache_compat import DSparkKVCacheGroup
+
 STATE_RING_ROWS = 32
 
 # Fixed dimensions accepted by the packaged mixed-quant attention ABI.
@@ -370,7 +372,7 @@ def group_cache_specs(specs):
 if not vllm_version_is("0.34.0"):
 
     @dataclass(slots=True)
-    class _V41CacheGroup(KVCacheGroup):
+    class _V41CacheGroup(DSparkKVCacheGroup):
         # vLLM projects kv_cache_specs per PP stage and builds the scheduler
         # from one projected worker. Keep the global logical identities.
         global_pages: tuple[CachePageSpec, ...] = field(default=(), kw_only=True)
