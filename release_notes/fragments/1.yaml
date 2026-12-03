@@ -1,5 +1,5 @@
 pr: 1
 entries:
   - category: feature
-    text: Transfer adapters can inspect the native DeepSeek V4.1 cache tensors for each layer, including separate index keys and scales.
+    text: Transfer adapters can inspect the native DeepSeek V4.1 cache tensors for each layer, including separate index keys and scales, and determine which history, sliding-window and circular-state pages to restore on decode.
     model: DeepSeek-V4.1

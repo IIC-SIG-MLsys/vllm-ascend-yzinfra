@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
@@ -52,6 +53,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
+    cache_group_recovery,
     cache_page_components,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
@@ -92,6 +94,42 @@ def test_page_components_keep_allocator_views_and_global_identities():
         (2, "index_scale"),
         (2, "c2_ring"),
     } <= identities
+
+
+def test_group_recovery_matches_the_scheduler_and_worker_views():
+    config = make_cache_config(3, draft_layers=3)
+    worker = _planner_groups(config.kv_cache_groups)
+    config.kv_cache_groups = worker
+    scheduler = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    for src, dst in zip(worker, scheduler.kv_cache_groups, strict=True):
+        policy = cache_group_recovery(dst)
+        assert policy == cache_group_recovery(src)
+        for spec in get_group_layer_layouts(src).values():
+            assert policy.circular == isinstance(spec, CircularBufferSpec)
+            if isinstance(spec, AscendSlidingWindowMLASpec):
+                assert policy.window_tokens == spec.sliding_window + getattr(spec, "extra_retained_tokens", 0)
+            else:
+                assert policy.window_tokens is None
+            assert policy.reuse_local_prefix == (not policy.circular and getattr(spec, "prefix_cacheable", True))
+
+
+def test_group_recovery_restores_non_cacheable_window_and_speculative_history():
+    spec = make_swa_cache_spec(
+        block_size=64, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="bfloat16", bounded_replay=True
+    )
+    if not hasattr(spec, "extra_retained_tokens"):
+        pytest.skip("This vLLM lane has no extra retained SWA tokens")
+    group = SimpleNamespace(distinct_specs=(replace(spec, extra_retained_tokens=4),))
+    policy = cache_group_recovery(group)
+    assert policy.window_tokens == 132
+    assert not policy.reuse_local_prefix
+    group.sliding_window_reach = 135
+    group.prefix_cacheable = True
+    projected = cache_group_recovery(group)
+    assert projected.window_tokens == 136 and projected.reuse_local_prefix
+    group.enable_kv_transfer = False
+    with pytest.raises(ValueError, match="transferable"):
+        cache_group_recovery(group)
 
 
 def test_page_components_reject_overlapping_native_pages():

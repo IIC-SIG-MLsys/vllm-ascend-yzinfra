@@ -147,6 +147,49 @@ def is_deepseek_v41_cache(specs_or_groups):
 
 
 @dataclass(frozen=True)
+class CacheGroupRecovery:
+    """Pages needed before the first forward at the received token boundary."""
+
+    window_tokens: int | None = None
+    circular: bool = False
+    reuse_local_prefix: bool = True
+
+
+def _recovery_for_spec(spec):
+    if isinstance(spec, CircularBufferSpec):
+        return CacheGroupRecovery(circular=True, reuse_local_prefix=False)
+    if isinstance(spec, AscendSlidingWindowMLASpec):
+        return CacheGroupRecovery(
+            window_tokens=spec.sliding_window + getattr(spec, "extra_retained_tokens", 0),
+            reuse_local_prefix=spec.prefix_cacheable,
+        )
+    if isinstance(spec, AscendMLAAttentionSpec):
+        return CacheGroupRecovery()
+    raise ValueError(f"Unsupported V4.1 P/D group spec: {type(spec).__name__}")
+
+
+def cache_group_recovery(group):
+    """Read the window, local-prefix and ring policy from the engine's group."""
+    if not getattr(group, "enable_kv_transfer", True):
+        raise ValueError("V4.1 P/D requires transferable cache groups")
+    specs = getattr(group, "distinct_specs", None)
+    if specs is None:
+        root = group.kv_cache_spec
+        specs = root.kv_cache_specs.values() if isinstance(root, UniformTypeKVCacheSpecs) else (root,)
+    policies = {_recovery_for_spec(spec) for spec in specs}
+    if len(policies) != 1:
+        raise ValueError("V4.1 P/D group requires a single recovery policy")
+    policy = policies.pop()
+    if policy.window_tokens is not None and hasattr(group, "sliding_window_reach"):
+        # Projected PP groups retain their scheduler manager policy even when
+        # a stage has no local layer in the group.
+        return CacheGroupRecovery(
+            window_tokens=1 + group.sliding_window_reach, reuse_local_prefix=group.prefix_cacheable
+        )
+    return policy
+
+
+@dataclass(frozen=True)
 class CachePageComponent:
     """One page-local tensor consumed by the V4.1 attention kernels."""
 
