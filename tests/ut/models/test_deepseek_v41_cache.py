@@ -1396,6 +1396,25 @@ def test_compressor_chunk_boundary_matches_vector_reference(config, chunks):
     torch.testing.assert_close(state[4, 6, :8], compressor.wkv(x[-1:].float())[0])
 
 
+@pytest.mark.parametrize("boundary", [64, 128])
+@torch.inference_mode()
+def test_c2_prefix_resume_uses_a_fresh_ring_at_an_aligned_boundary(config, boundary):
+    torch.manual_seed(11)
+    compressor = DeepseekV41Compressor(config, 2)
+    x = torch.randn(boundary + 9, 16, dtype=torch.bfloat16)
+    original = torch.zeros(3, STATE_RING_ROWS, compressor.width * 2)
+    restored = torch.zeros_like(original)
+    compressor_ratio2_reference(compressor, x[:boundary], 0, original, [1])
+    start = boundary
+    # The first odd-length chunk seeds a new residual for the next forward.
+    for length in (3, 1, 5):
+        chunk = x[start : start + length]
+        expected = compressor_ratio2_reference(compressor, chunk, start, original, [1])
+        actual = compressor_ratio2_reference(compressor, chunk, start, restored, [2])
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        start += length
+
+
 @pytest.mark.parametrize(
     "num_tokens,start,dtype",
     [
