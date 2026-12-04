@@ -138,7 +138,7 @@ def is_deepseek_v41_cache(specs_or_groups):
         specs = []
         for item in specs_or_groups:
             if not vllm_version_is("0.34.0") and isinstance(item, KVCacheGroup):
-                specs.extend(item.kv_cache_specs.values())
+                specs.extend(item.distinct_specs)
                 continue
             spec = getattr(item, "kv_cache_spec", item)
             if isinstance(spec, UniformTypeKVCacheSpecs):

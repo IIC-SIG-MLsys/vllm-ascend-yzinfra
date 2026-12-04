@@ -1524,3 +1524,10 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+
+
+# ** File: platform/patch_v41_cache_planning.py **
+# EngineCore sizes native V4.1 pipelines using the workers with local KV
+# storage. Empty stages keep the global block count and their projected groups.
+# Remove when vLLM's cross-worker planner excludes zero-cost stages from the
+# capacity minimum and materializes the full set of worker configurations.

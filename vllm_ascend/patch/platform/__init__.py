@@ -38,6 +38,10 @@ import vllm_ascend.patch.platform.patch_torch_utils  # noqa
 
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
+
+if not vllm_version_is("0.34.0"):
+    import vllm_ascend.patch.platform.patch_v41_cache_planning  # noqa: F401
+
 import vllm_ascend.patch.platform.patch_metrics_level  # noqa
 
 import vllm_ascend.patch.platform.patch_speculative_config  # noqa

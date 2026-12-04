@@ -1971,3 +1971,63 @@ def test_v41_query_bound_is_independent_of_adaptive_policy(method, enabled, num_
 def test_v41_query_bound_without_speculation():
     config = SimpleNamespace(speculative_config=None)
     assert AscendDSAV41MetadataBuilder.get_varlen_cudagraph_max_query_len(config, object()) == 1
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Native PP group projection")
+@pytest.mark.parametrize("empty_rank,override", [(0, None), (1, 32), (2, None)])
+def test_empty_pp_capacity_comes_from_populated_workers(monkeypatch, empty_rank, override):
+    from vllm.v1.engine import core as engine_core
+
+    from vllm_ascend.patch.platform import patch_v41_cache_planning
+    from vllm_ascend.worker.v2.attn_utils import unified_allocate_kv_cache
+
+    builder = AscendKVCacheConfigBuilder()
+    runtime = MagicMock()
+    runtime.parallel_config.pipeline_parallel_size = 3
+    runtime.parallel_config.tensor_parallel_size = runtime.parallel_config.decode_context_parallel_size = 1
+    runtime.model_config.original_max_model_len = runtime.model_config.max_model_len = 16
+    runtime.cache_config.num_gpu_blocks_override = override
+    runtime.cache_config.enable_extensible_kv_cache = False
+    runtime.cache_config.prefix_cache_retention_interval = None
+    runtime.attention_config.hisparse_config = runtime.kv_transfer_config = None
+    runtime.speculative_config.method = "dspark"
+    source = make_cache_config(3, draft_layers=3)
+    specs = {name: spec for g in source.kv_cache_groups for name, spec in get_group_layer_layouts(g).items()}
+    layers = {
+        name: replace(config, is_draft=".mtp." in f".{name}")
+        for name, config in make_layer_cache_configs(specs).items()
+    }
+    groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
+    monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
+    # A backbone and a draft stage have different physical costs per block.
+    ranks = [{n: layer for n, layer in layers.items() if layer.is_draft == draft} for draft in (False, True)]
+    costs = [
+        builder._get_pool_bytes_per_block(runtime, kv_cache_planning._project_kv_cache_groups_to_worker(groups, rank))
+        for rank in ranks
+    ]
+    monkeypatch.setattr(
+        kv_cache_planning,
+        "_max_memory_usage_bytes_from_groups",
+        lambda builder, runtime, groups: builder._get_pool_bytes_per_block(runtime, groups),
+    )
+    memory = [40 * costs[0], 48 * costs[1]]
+    memory.insert(empty_rank, 0)
+    ranks.insert(empty_rank, {})
+    costs.insert(empty_rank, 0)
+    assert engine_core.get_kv_cache_configs is patch_v41_cache_planning.get_kv_cache_configs
+    configs = engine_core.get_kv_cache_configs(runtime, ranks, memory, groups)
+    assert len(configs) == 3
+    assert {c.num_blocks for c in configs} == {override or 40}
+    assert [stage.bytes_per_block for stage in kv_cache_planning.get_pipeline_stages(runtime, configs)] == costs
+    for rank, config in enumerate(configs):
+        assert all(not g.layer_names for g in config.kv_cache_groups) == (rank == empty_rank)
+        assert bool(config.kv_cache_tensors) == (rank != empty_rank)
+    empty = configs[empty_rank]
+    assert unified_allocate_kv_cache(empty, torch.device("cpu"), None, []) == {}
+    assert [cache_group_page_specs(g) for g in empty.kv_cache_groups] == [cache_group_page_specs(g) for g in groups]
+    assert empty.needs_kv_cache_zeroing == configs[(empty_rank + 1) % len(configs)].needs_kv_cache_zeroing
+    if override is None:
+        with pytest.raises(ValueError, match="No available memory"):
+            engine_core.get_kv_cache_configs(runtime, ranks, [0, 0, 0], groups)
+    with pytest.raises(ValueError, match="no worker"):
+        engine_core.get_kv_cache_configs(runtime, [{}, {}, {}], [0, 0, 0], groups)

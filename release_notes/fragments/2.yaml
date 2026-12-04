@@ -1,0 +1,5 @@
+pr: 2
+entries:
+  - category: bugfix
+    text: DeepSeek V4.1 pipeline stages with no local KV layers can share the block capacity of the stages that hold KV pages without allocating a local KV buffer.
+    model: DeepSeek-V4.1
