@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Framework-side V4.1 cache placements within a shared allocation."""
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
 
 import torch
@@ -17,12 +17,14 @@ from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
+    KVCacheSpec,
     KVCacheTensor,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
+    DSparkKVCacheGroup,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -197,6 +199,8 @@ def is_deepseek_v41_cache(specs_or_groups):
     else:
         specs = []
         for item in specs_or_groups:
+            if isinstance(item, _V41CacheGroup):
+                return True
             if isinstance(item, KVCacheGroup):
                 specs.extend(item.kv_cache_specs.values())
                 continue
@@ -208,8 +212,110 @@ def is_deepseek_v41_cache(specs_or_groups):
     return any(getattr(spec, "model_version", None) == "deepseek_v41" for spec in specs)
 
 
+@dataclass(frozen=True, slots=True)
+class CacheGroupRecovery:
+    """Pages needed before the first forward at the received token boundary."""
+
+    window_tokens: int | None = None
+    circular: bool = False
+    reuse_local_prefix: bool = True
+
+
+def cache_group_recovery(group: KVCacheGroup) -> CacheGroupRecovery:
+    """Use the scheduler policy, including on PP stages without local layers."""
+    if not group.enable_kv_transfer:
+        raise ValueError("V4.1 P/D requires transferable cache groups")
+    specs = getattr(group, "distinct_specs", group.kv_cache_specs.values())
+    if not specs:
+        raise ValueError("Missing V4.1 cache group specs")
+    if all(isinstance(spec, CircularBufferSpec) for spec in specs):
+        return CacheGroupRecovery(circular=True, reuse_local_prefix=False)
+    if all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs):
+        return CacheGroupRecovery(
+            window_tokens=1 + group.sliding_window_reach, reuse_local_prefix=group.prefix_cacheable
+        )
+    if all(isinstance(spec, AscendMLAAttentionSpec) for spec in specs):
+        return CacheGroupRecovery(reuse_local_prefix=group.prefix_cacheable)
+    raise ValueError("V4.1 P/D group requires a single supported recovery policy")
+
+
+@dataclass(frozen=True, slots=True)
+class CachePageComponent:
+    """One page-local tensor consumed by the V4.1 attention kernels."""
+
+    layer: int
+    role: str
+    tensor: torch.Tensor
+    tokens_per_state: int
+
+
+@dataclass(frozen=True, slots=True)
+class CachePageSpec:
+    """Layout of one transferable component, independent of stage and allocator."""
+
+    layer: int
+    role: str
+    dtype: torch.dtype
+    shape: tuple[int, int, int]
+    tokens_per_state: int
+
+
+def _page_specs(layer_name: str, spec: KVCacheSpec) -> tuple[CachePageSpec, ...]:
+    if isinstance(spec, CircularBufferSpec):
+        roles = ("c2_ring",)
+    elif isinstance(spec, AscendSlidingWindowMLASpec):
+        roles = ("draft_swa" if ".mtp." in f".{layer_name}" else "swa",)
+    elif isinstance(spec, AscendMLAAttentionSpec):
+        if layer_name.endswith(".indexer.k_cache_folded"):
+            roles = ("folded_index",)
+        elif layer_name.endswith(".indexer.k_cache"):
+            roles = ("index_k", "index_scale")
+        elif layer_name.endswith(".long_kv_cache"):
+            roles = ("long_kv",)
+        else:
+            raise ValueError(f"Unknown V4.1 MLA cache {layer_name}")
+    else:
+        raise ValueError(f"Unsupported V4.1 cache spec for {layer_name}: {type(spec).__name__}")
+
+    layer = _draft_layer_number(layer_name) if roles == ("draft_swa",) else _layer_number(layer_name)
+    pages = []
+    for role in roles:
+        dtype = spec.scale_dtype if role == "index_scale" else spec.dtype
+        width = spec.scale_dim if role == "index_scale" else spec.head_size
+        pages.append(
+            CachePageSpec(layer, role, dtype, (spec.num_states, spec.num_kv_heads, width), spec.tokens_per_state)
+        )
+    return tuple(pages)
+
+
+def cache_group_page_specs(group: KVCacheGroup) -> tuple[CachePageSpec, ...]:
+    """Full component inventory, including layers on other pipeline stages."""
+    if isinstance(group, _V41CacheGroup):
+        specs = group.global_specs
+    elif getattr(group, "unprojected_specs", ()) or not group.kv_cache_specs:
+        raise ValueError("Projected V4.1 group is missing its global component inventory")
+    else:
+        specs = group.kv_cache_specs
+    return tuple(page for name, spec in specs.items() for page in _page_specs(name, spec))
+
+
+def cache_page_components(layer_name: str, spec: KVCacheSpec, cache, num_blocks: int) -> tuple[CachePageComponent, ...]:
+    """Describe registered cache views with scheduler block IDs on axis zero."""
+    tensors = cache if isinstance(cache, (list, tuple)) else (cache,)
+    components = []
+    for index, (page, tensor) in enumerate(zip(_page_specs(layer_name, spec), tensors, strict=True)):
+        dtype = page.dtype
+        shape = (num_blocks, *page.shape)
+        if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype or tuple(tensor.shape) != shape:
+            raise ValueError(f"V4.1 {layer_name} component {index} requires {shape} in {dtype}")
+        if num_blocks <= 0 or not tensor[0].is_contiguous() or tensor.stride(0) < tensor[0].numel():
+            raise ValueError(f"V4.1 {layer_name} component {index} has overlapping or strided page contents")
+        components.append(CachePageComponent(page.layer, page.role, tensor, page.tokens_per_state))
+    return tuple(components)
+
+
 def _layer_number(name):
-    return int(name.rsplit(".layers.", 1)[1].split(".", 1)[0])
+    return int(("." + name).rsplit(".layers.", 1)[1].split(".", 1)[0])
 
 
 def _draft_layer_number(name):
@@ -311,11 +417,25 @@ def group_cache_specs(specs):
     return [UniformTypeKVCacheSpecs.from_specs(group) for group in _group_layer_specs(specs)]
 
 
+@dataclass(slots=True)
+class _V41CacheGroup(DSparkKVCacheGroup):
+    # DistKV reads a group at a time, including on workers without local layers.
+    global_specs: dict[str, KVCacheSpec] = field(kw_only=True, repr=False, compare=False)
+
+    @property
+    def distinct_specs(self) -> tuple[KVCacheSpec, ...]:
+        """Keep the model-wide layouts visible on both vLLM planning APIs."""
+        return tuple(dict.fromkeys(self.global_specs.values()))
+
+
 def group_layer_configs(layer_configs):
     """Reuse the V4.1 slot topology with native block-table groups."""
     specs = {name: config.spec for name, config in layer_configs.items()}
     return [
-        KVCacheGroup.from_layers({name: replace(layer_configs[name], spec=spec) for name, spec in group.items()})
+        _V41CacheGroup.from_layers(
+            {name: replace(layer_configs[name], spec=spec) for name, spec in group.items()},
+            global_specs=group,
+        )
         for group in _group_layer_specs(specs)
         if group
     ]

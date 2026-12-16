@@ -11,7 +11,7 @@ no longer needs a monkey patch for these decisions.
 
 from collections import defaultdict
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import fields, replace
 from typing import cast
 
 from vllm.config import VllmConfig
@@ -35,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_compat import DSparkKVCacheGroup as _DSparkKVCacheGroup
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -113,14 +114,6 @@ from vllm_ascend.models.step5.cache_config import (
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 from vllm_ascend.utils import vllm_version_is
-
-
-@dataclass
-class _DSparkKVCacheGroup(KVCacheGroup):
-    # Keep global ownership when Core projects the group onto a PP rank.
-    draft_prefix_only: bool = field(default=False, compare=False)
-    resident_context: bool = field(default=False, compare=False)
-    backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
 def _is_hisparse_enabled(vllm_config: VllmConfig) -> bool:
@@ -388,6 +381,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         """Return the pool cost used to build the native descriptors."""
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
+        if is_deepseek_v41_cache(kv_cache_groups):
+            return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
@@ -396,8 +391,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return get_step5_pool_bytes_per_block(kv_cache_groups)
         if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
-        if is_deepseek_v41_cache(kv_cache_groups):
-            return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
         qwen_bytes = get_qwen4_exp_pool_bytes_per_block(native_groups)
@@ -450,14 +443,15 @@ def _annotate_dspark_groups(groups, layer_configs):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import resident_mla_context_group_ids
 
     resident_groups = set(resident_mla_context_group_ids(groups))
-    return [
-        _DSparkKVCacheGroup(
-            **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
-            draft_prefix_only=all(layer_configs[name].is_draft for name in group.layer_names),
-            resident_context=i in resident_groups,
-        )
-        for i, group in enumerate(groups)
-    ]
+    annotated = []
+    for i, group in enumerate(groups):
+        # Preserve model-specific fields through Core's stage projection.
+        if not isinstance(group, _DSparkKVCacheGroup):
+            group = _DSparkKVCacheGroup(**{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)})
+        group.draft_prefix_only = all(layer_configs[name].is_draft for name in group.layer_names)
+        group.resident_context = i in resident_groups
+        annotated.append(group)
+    return annotated
 
 
 def _get_native_replicated_draft_pools(groups):

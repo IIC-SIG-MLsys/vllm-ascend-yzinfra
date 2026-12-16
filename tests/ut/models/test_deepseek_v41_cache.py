@@ -62,6 +62,9 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
+    cache_group_page_specs,
+    cache_group_recovery,
+    cache_page_components,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     get_layer_tuples,
@@ -77,6 +80,91 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
+
+
+def _transfer_layers(config):
+    specs = {name: spec for g in config.kv_cache_groups for name, spec in get_group_layer_layouts(g).items()}
+    return make_layer_cache_configs(specs, draft_names={name for name in specs if ".mtp." in f".{name}"})
+
+
+def _project_groups(groups, layers):
+    if vllm_version_is("0.35.0"):
+        return kv_cache_planning._project_kv_cache_groups_to_worker(groups, layers)
+    return [group.for_layers(layers) for group in groups]
+
+
+@pytest.mark.parametrize("dspark", [False, True])
+def test_persistent_prefix_inventory_survives_empty_pipeline_projection(dspark):
+    config = make_cache_config(3, draft_layers=3)
+    layers = _transfer_layers(config)
+    runtime = SimpleNamespace(speculative_config=SimpleNamespace(method="dspark") if dspark else None)
+    native = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
+    _, caches = allocate_cache_views(config)
+    projected = _project_groups(native, {})
+    identities = set()
+    for source, empty in zip(native, projected, strict=True):
+        assert not empty.layer_names
+        if dspark:
+            assert empty.draft_prefix_only == all(layers[name].is_draft for name in source.layer_names)
+            assert empty.resident_context == any(
+                isinstance(spec, AscendMLAAttentionSpec) and not spec.store_on_host
+                for spec in source.kv_cache_specs.values()
+            )
+        pages = cache_group_page_specs(empty)
+        assert pages == cache_group_page_specs(source)
+        policy = cache_group_recovery(empty)
+        assert policy == cache_group_recovery(source)
+        actual = []
+        for name, spec in source.kv_cache_specs.items():
+            assert policy.circular == isinstance(spec, CircularBufferSpec)
+            window = (
+                spec.sliding_window + spec.extra_retained_tokens
+                if isinstance(spec, AscendSlidingWindowMLASpec)
+                else None
+            )
+            assert policy.window_tokens == window
+            assert policy.reuse_local_prefix == (not policy.circular and getattr(spec, "prefix_cacheable", True))
+            view = caches[name]
+            tensors = view if isinstance(view, (tuple, list)) else (view,)
+            for component, tensor in zip(cache_page_components(name, spec, view, 3), tensors, strict=True):
+                assert component.tensor is tensor
+                identity = (component.layer, component.role)
+                assert identity not in identities
+                identities.add(identity)
+                actual.append((*identity, tensor.dtype, tuple(tensor.shape[1:]), component.tokens_per_state))
+        assert [(p.layer, p.role, p.dtype, p.shape, p.tokens_per_state) for p in pages] == actual
+    assert {
+        (0, "swa"),
+        (0, "draft_swa"),
+        (2, "long_kv"),
+        (2, "index_k"),
+        (2, "index_scale"),
+        (2, "c2_ring"),
+    } <= identities
+
+
+def test_group_recovery_restores_non_cacheable_window_and_speculative_history():
+    spec = make_swa_cache_spec(
+        block_size=64, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="bfloat16", bounded_replay=True
+    )
+    group = _planner_groups(
+        make_cache_groups(group_cache_specs({"layers.2.swa_cache": replace(spec, extra_retained_tokens=4)}))
+    )[0]
+    policy = cache_group_recovery(group)
+    assert policy.window_tokens == 132
+    assert not policy.reuse_local_prefix
+    group.enable_kv_transfer = False
+    with pytest.raises(ValueError, match="transferable"):
+        cache_group_recovery(group)
+
+
+def test_page_components_reject_overlapping_native_pages():
+    spec = make_swa_cache_spec(
+        block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="bfloat16"
+    )
+    cache = torch.empty((1, spec.num_states, spec.num_kv_heads, spec.head_size), dtype=spec.dtype)
+    with pytest.raises(ValueError, match="overlapping"):
+        cache_page_components("model.layers.2.self_attn.swa_cache", spec, cache.expand(3, -1, -1, -1), 3)
 
 
 def _planner_groups(groups):
@@ -1937,3 +2025,77 @@ def test_v41_query_bound_is_independent_of_adaptive_policy(method, enabled, num_
 def test_v41_query_bound_without_speculation():
     config = SimpleNamespace(speculative_config=None)
     assert AscendDSAV41MetadataBuilder.get_varlen_cudagraph_max_query_len(config, object()) == 1
+
+
+@pytest.mark.parametrize("empty_stage,override", [(0, None), (1, 32), (2, None)])
+def test_empty_pp_capacity_comes_from_populated_workers(runtime, monkeypatch, empty_stage, override):
+    from vllm.v1.engine import core as engine_core
+
+    from vllm_ascend.patch.platform import patch_kv_cache_owner_map  # noqa: F401
+    from vllm_ascend.worker.v2.attn_utils import unified_allocate_kv_cache
+
+    builder = AscendKVCacheConfigBuilder()
+    runtime.parallel_config.pipeline_parallel_size = 3
+    runtime.parallel_config.prefill_context_parallel_size = runtime.parallel_config.tensor_parallel_size = 2
+    width = runtime.parallel_config.prefill_context_parallel_size * runtime.parallel_config.tensor_parallel_size
+    runtime.max_in_flight_tokens = 16
+    runtime.model_config.original_max_model_len = runtime.model_config.max_model_len = 16
+    runtime.cache_config.num_gpu_blocks_override = override
+    runtime.cache_config.enable_extensible_kv_cache = False
+    runtime.cache_config.kv_cache_layout = "LBNHC"
+    runtime.speculative_config = SimpleNamespace(method="dspark")
+    layers = _transfer_layers(make_cache_config(3, draft_layers=3))
+    groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
+    monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
+    # A backbone and a draft stage have different physical costs per block.
+    stages = [{n: layer for n, layer in layers.items() if layer.is_draft == draft} for draft in (False, True)]
+    stages.insert(empty_stage, {})
+    costs = [builder._get_pool_bytes_per_block(runtime, _project_groups(groups, stage)) for stage in stages]
+    # The last TP/PCP replica sets the stage's budget.
+    limits = [40, 48]
+    limits.insert(empty_stage, 0)
+    ranks = [stage for stage in stages for _ in range(width)]
+    memory = [cost * (limit + i) for cost, limit in zip(costs, limits, strict=True) for i in reversed(range(width))]
+
+    def plan(ranks, memory):
+        if vllm_version_is("0.35.0"):
+            workers = engine_core.get_kv_cache_configs(runtime, ranks, memory, groups)
+            return kv_cache_utils.generate_scheduler_kv_cache_config(workers), workers
+        return engine_core.plan_kv_cache(runtime, ranks, memory, groups)
+
+    scheduler, configs = plan(ranks, memory)
+    assert len(configs) == len(ranks)
+    assert runtime.parallel_config.pipeline_parallel_size == 3
+    assert [cache_group_page_specs(g) for g in scheduler.kv_cache_groups] == [cache_group_page_specs(g) for g in groups]
+    assert scheduler.dspark_draft_only_group_ids == tuple(
+        i for i, group in enumerate(groups) if group.draft_prefix_only
+    )
+    if vllm_version_is("0.35.0"):
+        backbone_rank, draft_rank = (i for i in range(3) if i != empty_stage)
+        owners = {i: (draft_rank if group.draft_prefix_only else backbone_rank,) for i, group in enumerate(groups)}
+        assert scheduler.pp_group_owner_stages == owners
+        planned = kv_cache_planning.get_pipeline_stages(runtime, configs)
+    else:
+        planned = scheduler.pipeline_stages
+        assert [stage.layers for stage in planned] == [frozenset(stage) for stage in stages]
+        assert all(config.pipeline_stages == planned for config in configs)
+    assert {c.num_blocks for c in [scheduler, *configs]} == {override or 40}
+    assert [stage.bytes_per_block for stage in planned] == costs
+    for rank, config in zip(ranks, configs, strict=True):
+        assert {name for g in config.kv_cache_groups for name in g.layer_names} == set(rank)
+        assert bool(config.kv_cache_tensors) == bool(rank)
+    empty = configs[empty_stage * width]
+    views = unified_allocate_kv_cache(
+        empty, torch.device("cpu"), KVCacheLayout.LBNHC, [], attn_groups=[], shared_layers={}
+    )
+    assert not views
+    if not vllm_version_is("0.35.0"):
+        assert not views.memory.base_tensors
+        assert views.kernel_block_sizes == tuple(group.block_size for group in groups)
+    assert [cache_group_page_specs(g) for g in empty.kv_cache_groups] == [cache_group_page_specs(g) for g in groups]
+    assert all(c.needs_kv_cache_zeroing == scheduler.needs_kv_cache_zeroing for c in configs)
+    if override is None:
+        with pytest.raises(ValueError, match="No available memory"):
+            plan(ranks, [0] * len(ranks))
+    with pytest.raises(ValueError, match="no worker"):
+        plan([{}] * len(ranks), [0] * len(ranks))

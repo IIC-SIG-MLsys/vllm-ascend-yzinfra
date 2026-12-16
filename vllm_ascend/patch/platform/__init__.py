@@ -52,8 +52,10 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #       On v0.35.0 the scheduler keeps one worker's projected config and
 #       cannot tell which PP stage owns a group that is empty on that worker.
 #       On main, the separate scheduler config lacks the worker builder's
-#       transfer and DSpark metadata.
+#       transfer and DSpark metadata. Both planners divide by the block
+#       size even on V4.1 stages with no local KV layers.
 #    How:
+#       Size V4.1 on populated workers and restore empty stages in rank order.
 #       On v0.35.0 attach group owners to each worker before the scheduler
 #       copies one config. On main propagate only transfer and DSpark
 #       metadata unless QSA HiSparse is enabled.
@@ -61,7 +63,7 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #       vLLM #71176 exposes the stage plan to both halves of Mooncake.
 #    Future Plan:
 #       Drop the owner map when v0.35.0 support ends. Remove the remaining
-#       patch once upstream supports attaching scheduler KV cache metadata.
+#       patch once upstream handles zero-cost stages and scheduler metadata.
 #
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -12,6 +12,14 @@ from dataclasses import dataclass, field, fields
 from vllm.v1 import kv_cache_interface as kvi
 
 
+@dataclass
+class DSparkKVCacheGroup(kvi.KVCacheGroup):
+    # Keep global ownership when Core projects the group onto a PP rank.
+    draft_prefix_only: bool = field(default=False, compare=False)
+    resident_context: bool = field(default=False, compare=False)
+    backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
+
+
 @dataclass(frozen=True, kw_only=True)
 class LegacyMambaSpec(kvi.MambaSpec):
     mamba_cache_mode: str = "none"
