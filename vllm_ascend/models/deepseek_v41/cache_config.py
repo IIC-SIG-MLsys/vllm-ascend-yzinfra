@@ -353,10 +353,8 @@ def get_layer_tuples(specs):
         folded_bytes = folded_spec.unpadded_page_size_bytes if folded_spec is not None else 0
         if slot_idx < len(draft_swa):
             aliases.append(draft_swa[slot_idx])
-        capacity = max(
-            kv_bytes + index_bytes + folded_bytes,
-            *(specs[name].unpadded_page_size_bytes for name in aliases),
-        )
+        alias_bytes = max((specs[name].unpadded_page_size_bytes for name in aliases), default=0)
+        capacity = max(kv_bytes + index_bytes + folded_bytes, alias_bytes)
         layer_tuples.append((kv_name, index_name, *((folded_name,) if folded_spec is not None else ()), *aliases))
         page_sizes.append(capacity)
     return page_sizes, layer_tuples

@@ -60,6 +60,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     declared_kwarg,
 )
+from vllm_ascend.models import configure_kv_transfer
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     cache_group_page_specs,
@@ -91,6 +92,34 @@ def _project_groups(groups, layers):
     if vllm_version_is("0.35.0"):
         return kv_cache_planning._project_kv_cache_groups_to_worker(groups, layers)
     return [group.for_layers(layers) for group in groups]
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both"])
+def test_v41_transfer_captures_checkpoint_before_worker_defaults(role):
+    target = SimpleNamespace(hf_config=DeepseekV41Config(architectures=["DeepseekV41ForCausalLM"]))
+    draft = SimpleNamespace(hf_config=DeepseekV41Config())
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role=role),
+        model_config=target,
+        speculative_config=SimpleNamespace(draft_model_config=draft),
+    )
+    originals = [model.hf_config.to_dict() for model in (target, draft)]
+    configure_kv_transfer(config)
+    target.hf_config.is_mm_prefix_lm = True
+    draft.hf_config.worker_metadata = True
+    configure_kv_transfer(config)
+    assert [model.ascend_v41_checkpoint_config for model in (target, draft)] == originals
+
+
+def test_v41_pipeline_mirror_without_local_window():
+    prefix = "model.layers.20.self_attn"
+    specs = {
+        prefix + ".long_kv_cache": make_mla_cache_spec(block_size=128, head_size=512, compress_ratio=1),
+        prefix + ".indexer.k_cache": make_index_cache_spec(block_size=128, head_size=128, compress_ratio=1),
+    }
+    sizes, slots = get_layer_tuples(specs)
+    assert slots == [tuple(specs)]
+    assert sizes == [sum(spec.unpadded_page_size_bytes for spec in specs.values())]
 
 
 @pytest.mark.parametrize("dspark", [False, True])
