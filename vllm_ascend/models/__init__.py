@@ -10,12 +10,21 @@ _KV_TRANSFER_ADAPTERS = {
 
 
 def configure_kv_transfer(config) -> None:
-    """Select a model-specific producer through the standard connector factory."""
-    if getattr(getattr(config, "kv_transfer_config", None), "kv_role", None) != "kv_producer":
+    """Prepare model-specific transfer metadata before workers load weights."""
+    transfer = getattr(config, "kv_transfer_config", None)
+    if transfer is None:
         return
     model = getattr(config, "model_config", None)
     architectures = getattr(getattr(model, "hf_config", None), "architectures", None)
     if isinstance(architectures, (list, tuple)):
+        if "DeepseekV41ForCausalLM" in architectures:
+            # Worker-side vision and DSpark initialization mutate the HF configs.
+            draft = getattr(getattr(config, "speculative_config", None), "draft_model_config", None)
+            for checkpoint in (model, draft):
+                if checkpoint is not None and not hasattr(checkpoint, "ascend_v41_checkpoint_config"):
+                    checkpoint.ascend_v41_checkpoint_config = checkpoint.hf_config.to_dict()
+        if getattr(transfer, "kv_role", None) != "kv_producer":
+            return
         for name in architectures:
             if module := _KV_TRANSFER_ADAPTERS.get(name):
                 import_module(module, __name__).configure(config)
