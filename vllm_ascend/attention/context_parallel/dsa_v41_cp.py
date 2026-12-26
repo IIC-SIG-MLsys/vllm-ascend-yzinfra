@@ -131,6 +131,10 @@ class V41PCPC2Metadata:
     ring_token_offsets: torch.Tensor
 
 
+_C2_PINNED_RING_SLOTS = 8
+_C2_PREFILL_HOST_RINGS: dict[tuple[str, int | None], dict] = {}
+
+
 def build_v41_pcp_c2_metadata(
     batch,
     world,
@@ -155,75 +159,256 @@ def build_v41_pcp_c2_metadata(
     manager.pcp_world_size, manager.dcp_world_size = world, dcp_world_size
     manager.shard_decode_requests = decode_sharded
     rank_segments = [manager._get_rank_segments(r, query_lens, is_prefilling, query_start_rows) for r in range(world)]
+    query_start_rows_list = query_start_rows.tolist()
+    num_tokens = batch.num_tokens
     rank_send_rows = []
     for peer_segments in rank_segments:
         global_to_local_rows = {}
         for segment in peer_segments:
             req_idx = segment.global_batch_req_idx
             chunk_start_row = segment.global_batch_slice.start
-            chunk_end_row = min(segment.global_batch_slice.stop, batch.num_tokens)
+            chunk_end_row = min(segment.global_batch_slice.stop, num_tokens)
             if chunk_end_row <= chunk_start_row:
                 continue
+            local_base = segment.rank_local_batch_slice.start - chunk_start_row
+            q_end = query_start_rows_list[req_idx + 1]
             ring_tail_start_row = max(
-                chunk_start_row, min(int(query_start_rows[req_idx + 1]), batch.num_tokens) - STATE_RING_ROWS
+                chunk_start_row, (q_end if q_end < num_tokens else num_tokens) - STATE_RING_ROWS
             )
-            for global_row in {*range(ring_tail_start_row, chunk_end_row), chunk_end_row - 1}:
-                global_to_local_rows[global_row] = segment.rank_local_batch_slice.start + global_row - chunk_start_row
+            if ring_tail_start_row < chunk_end_row:
+                for global_row in range(ring_tail_start_row, chunk_end_row):
+                    global_to_local_rows[global_row] = local_base + global_row
+            else:
+                last_row = chunk_end_row - 1
+                global_to_local_rows[last_row] = local_base + last_row
         rank_send_rows.append(sorted(global_to_local_rows.items()))
     num_send_rows = max(1, min_send_rows, *(len(rows) for rows in rank_send_rows))
     global_to_gathered_rows: dict[int, int] = {}
     for peer_rank, row_pairs in enumerate(rank_send_rows):
+        peer_base = peer_rank * num_send_rows
         for send_row_idx, (global_row, _) in enumerate(row_pairs):
             # Replicated tokens use the first copy in the rank-major gather.
-            global_to_gathered_rows.setdefault(global_row, peer_rank * num_send_rows + send_row_idx)
-    prev_token_row_indices = []
-    for segment in rank_segments[rank]:
-        req_idx, chunk_start_row = segment.global_batch_req_idx, segment.global_batch_slice.start
-        # CPU lengths can be optimistic after draft rejection. The pooling
-        # kernel uses the exact device start to decide whether it needs this row.
-        prev_token_row_indices.append(
-            global_to_gathered_rows[chunk_start_row - 1]
-            if query_start_rows[req_idx] < chunk_start_row < batch.num_tokens
-            else -1
-        )
+            if global_row not in global_to_gathered_rows:
+                global_to_gathered_rows[global_row] = peer_base + send_row_idx
+    prev_token_row_indices = [
+        global_to_gathered_rows[segment.global_batch_slice.start - 1]
+        if query_start_rows_list[segment.global_batch_req_idx] < segment.global_batch_slice.start < num_tokens
+        else -1
+        for segment in rank_segments[rank]
+    ]
     ring_source_row_indices, ring_request_indices, ring_token_offsets = [], [], []
     for req_idx in range(len(query_lens)):
-        request_end_row = min(int(query_start_rows[req_idx + 1]), batch.num_tokens)
-        for global_row in range(
-            max(int(query_start_rows[req_idx]), request_end_row - STATE_RING_ROWS), request_end_row
-        ):
+        q_start = query_start_rows_list[req_idx]
+        q_next = query_start_rows_list[req_idx + 1]
+        request_end_row = q_next if q_next < num_tokens else num_tokens
+        tail_start = request_end_row - STATE_RING_ROWS
+        if q_start > tail_start:
+            tail_start = q_start
+        for global_row in range(tail_start, request_end_row):
             ring_source_row_indices.append(global_to_gathered_rows[global_row])
             ring_request_indices.append(req_idx)
-            ring_token_offsets.append(global_row - int(query_start_rows[req_idx]))
+            ring_token_offsets.append(global_row - q_start)
     send_token_indices = [local_row for _, local_row in rank_send_rows[rank]]
 
-    def to_device_tensor(name, values, size, fill, dtype):
-        value = torch.tensor(values + [fill] * (size - len(values)), dtype=dtype)
-        if device.type != "cpu":
-            value = value.pin_memory()
-        if buffers is None:
-            return value.to(device=device, non_blocking=True)
-        if name not in buffers:
-            buffers[name] = torch.empty(buffer_capacity, dtype=dtype, device=device)
-        result = buffers[name][:size]
-        result.copy_(value, non_blocking=True)
-        return result
-
-    # Pad on the host and copy directly into the final graph-stable buffers.
     ring_rows = num_ring_rows or len(ring_source_row_indices)
+    n_send = len(send_token_indices)
+
+    if device.type == "cpu":
+        def to_cpu_tensor(name, values, size, fill, dtype):
+            value = torch.tensor(values + [fill] * (size - len(values)), dtype=dtype)
+            if buffers is None:
+                return value
+            if name not in buffers:
+                buffers[name] = torch.empty(buffer_capacity, dtype=dtype, device=device)
+            result = buffers[name][:size]
+            result.copy_(value)
+            return result
+
+        return V41PCPC2Metadata(
+            send_token_indices=to_cpu_tensor("send_token_indices", send_token_indices, num_send_rows, 0, torch.int64),
+            send_valid_mask=to_cpu_tensor("send_valid_mask", [True] * n_send, num_send_rows, False, torch.bool),
+            prev_token_row_indices=to_cpu_tensor(
+                "prev_token_row_indices", prev_token_row_indices, num_local_reqs, -1, torch.int64
+            ),
+            ring_source_row_indices=to_cpu_tensor(
+                "ring_source_row_indices", ring_source_row_indices, ring_rows, 0, torch.int64
+            ),
+            ring_request_indices=to_cpu_tensor(
+                "ring_request_indices", ring_request_indices, ring_rows, -1, torch.int64
+            ),
+            ring_token_offsets=to_cpu_tensor("ring_token_offsets", ring_token_offsets, ring_rows, 0, torch.int64),
+        )
+
+    # Pack all 6 C2 metadata tensors into a compact contiguous pinned-ring slab (~8.75 KB in Decode)
+    # and issue 1 async H2D DMA, avoiding copying unused Prefill buffer_capacity (8192 -> 328 KB).
+    if buffers is not None:
+        state = buffers.get("_c2_packed_state")
+        if (
+            state is None
+            or num_send_rows > state["cap_send"]
+            or num_local_reqs > state["cap_prev"]
+            or ring_rows > state["cap_ring"]
+        ):
+            cap_send = max(num_send_rows, 256)
+            cap_prev = max(num_local_reqs, 64)
+            cap_ring = max(ring_rows, 256)
+            b_send = cap_send * 8
+            b_prev = cap_prev * 8
+            b_ring = cap_ring * 8
+            o_prev = b_send
+            o_rsrc = o_prev + b_prev
+            o_rreq = o_rsrc + b_ring
+            o_roff = o_rreq + b_ring
+            o_mask = o_roff + b_ring
+            total_bytes = o_mask + cap_send
+            dev_slab = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+            host_slabs = [
+                torch.empty(total_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(_C2_PINNED_RING_SLOTS)
+            ]
+            dev_views = (
+                dev_slab[0:b_send].view(torch.int64),
+                dev_slab[o_prev:o_rsrc].view(torch.int64),
+                dev_slab[o_rsrc:o_rreq].view(torch.int64),
+                dev_slab[o_rreq:o_roff].view(torch.int64),
+                dev_slab[o_roff:o_mask].view(torch.int64),
+                dev_slab[o_mask:total_bytes].view(torch.bool),
+            )
+            host_nps = [
+                (
+                    s[0:b_send].view(torch.int64).numpy(),
+                    s[o_prev:o_rsrc].view(torch.int64).numpy(),
+                    s[o_rsrc:o_rreq].view(torch.int64).numpy(),
+                    s[o_rreq:o_roff].view(torch.int64).numpy(),
+                    s[o_roff:o_mask].view(torch.int64).numpy(),
+                    s[o_mask:total_bytes].view(torch.bool).numpy(),
+                )
+                for s in host_slabs
+            ]
+            state = {
+                "cap_send": cap_send,
+                "cap_prev": cap_prev,
+                "cap_ring": cap_ring,
+                "idx": 0,
+                "dev_slab": dev_slab,
+                "host_slabs": host_slabs,
+                "dev_views": dev_views,
+                "host_nps": host_nps,
+            }
+            buffers["_c2_packed_state"] = state
+
+        slot = state["idx"] & (_C2_PINNED_RING_SLOTS - 1)
+        state["idx"] += 1
+        h_send, h_prev, h_rsrc, h_rreq, h_roff, h_mask = state["host_nps"][slot]
+
+        if n_send:
+            h_send[:n_send] = send_token_indices
+            h_mask[:n_send] = True
+        if n_send < num_send_rows:
+            h_send[n_send:num_send_rows] = 0
+            h_mask[n_send:num_send_rows] = False
+
+        n_prev = len(prev_token_row_indices)
+        if n_prev:
+            h_prev[:n_prev] = prev_token_row_indices
+        if n_prev < num_local_reqs:
+            h_prev[n_prev:num_local_reqs] = -1
+
+        n_ring = len(ring_source_row_indices)
+        if n_ring:
+            h_rsrc[:n_ring] = ring_source_row_indices
+            h_rreq[:n_ring] = ring_request_indices
+            h_roff[:n_ring] = ring_token_offsets
+        if n_ring < ring_rows:
+            h_rsrc[n_ring:ring_rows] = 0
+            h_rreq[n_ring:ring_rows] = -1
+            h_roff[n_ring:ring_rows] = 0
+
+        state["dev_slab"].copy_(state["host_slabs"][slot], non_blocking=True)
+        d_send, d_prev, d_rsrc, d_rreq, d_roff, d_mask = state["dev_views"]
+        return V41PCPC2Metadata(
+            send_token_indices=d_send[:num_send_rows],
+            send_valid_mask=d_mask[:num_send_rows],
+            prev_token_row_indices=d_prev[:num_local_reqs],
+            ring_source_row_indices=d_rsrc[:ring_rows],
+            ring_request_indices=d_rreq[:ring_rows],
+            ring_token_offsets=d_roff[:ring_rows],
+        )
+
+    # Dynamic (Prefill / eager) path: pack tightly into 1 pinned host slice and issue 1 async H2D copy.
+    b_send = num_send_rows * 8
+    b_prev = num_local_reqs * 8
+    b_ring = ring_rows * 8
+    o_prev = b_send
+    o_rsrc = o_prev + b_prev
+    o_rreq = o_rsrc + b_ring
+    o_roff = o_rreq + b_ring
+    o_mask = o_roff + b_ring
+    packed_bytes = o_mask + num_send_rows
+    if packed_bytes == 0:
+        empty_i64 = torch.empty(0, dtype=torch.int64, device=device)
+        return V41PCPC2Metadata(
+            send_token_indices=empty_i64,
+            send_valid_mask=torch.empty(0, dtype=torch.bool, device=device),
+            prev_token_row_indices=empty_i64,
+            ring_source_row_indices=empty_i64,
+            ring_request_indices=empty_i64,
+            ring_token_offsets=empty_i64,
+        )
+
+    dev_key = (device.type, device.index)
+    pstate = _C2_PREFILL_HOST_RINGS.get(dev_key)
+    if pstate is None or packed_bytes > pstate["cap"]:
+        cap_bytes = max(((packed_bytes + 4095) // 4096) * 4096, 65536)
+        pstate = {
+            "cap": cap_bytes,
+            "idx": 0,
+            "slots": [
+                torch.empty(cap_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(_C2_PINNED_RING_SLOTS)
+            ],
+        }
+        _C2_PREFILL_HOST_RINGS[dev_key] = pstate
+    slot = pstate["idx"] & (_C2_PINNED_RING_SLOTS - 1)
+    pstate["idx"] += 1
+    hs = pstate["slots"][slot]
+
+    if num_send_rows:
+        h_send = hs[0:b_send].view(torch.int64).numpy()
+        h_mask = hs[o_mask:packed_bytes].view(torch.bool).numpy()
+        if n_send:
+            h_send[:n_send] = send_token_indices
+            h_mask[:n_send] = True
+        if n_send < num_send_rows:
+            h_send[n_send:num_send_rows] = 0
+            h_mask[n_send:num_send_rows] = False
+    if num_local_reqs:
+        h_prev = hs[o_prev:o_rsrc].view(torch.int64).numpy()
+        n_prev = len(prev_token_row_indices)
+        if n_prev:
+            h_prev[:n_prev] = prev_token_row_indices
+        if n_prev < num_local_reqs:
+            h_prev[n_prev:num_local_reqs] = -1
+    if ring_rows:
+        h_rsrc = hs[o_rsrc:o_rreq].view(torch.int64).numpy()
+        h_rreq = hs[o_rreq:o_roff].view(torch.int64).numpy()
+        h_roff = hs[o_roff:o_mask].view(torch.int64).numpy()
+        n_ring = len(ring_source_row_indices)
+        if n_ring:
+            h_rsrc[:n_ring] = ring_source_row_indices
+            h_rreq[:n_ring] = ring_request_indices
+            h_roff[:n_ring] = ring_token_offsets
+        if n_ring < ring_rows:
+            h_rsrc[n_ring:ring_rows] = 0
+            h_rreq[n_ring:ring_rows] = -1
+            h_roff[n_ring:ring_rows] = 0
+
+    dp = hs[:packed_bytes].to(device=device, non_blocking=True)
     return V41PCPC2Metadata(
-        send_token_indices=to_device_tensor("send_token_indices", send_token_indices, num_send_rows, 0, torch.int64),
-        send_valid_mask=to_device_tensor(
-            "send_valid_mask", [True] * len(send_token_indices), num_send_rows, False, torch.bool
-        ),
-        prev_token_row_indices=to_device_tensor(
-            "prev_token_row_indices", prev_token_row_indices, num_local_reqs, -1, torch.int64
-        ),
-        ring_source_row_indices=to_device_tensor(
-            "ring_source_row_indices", ring_source_row_indices, ring_rows, 0, torch.int64
-        ),
-        ring_request_indices=to_device_tensor("ring_request_indices", ring_request_indices, ring_rows, -1, torch.int64),
-        ring_token_offsets=to_device_tensor("ring_token_offsets", ring_token_offsets, ring_rows, 0, torch.int64),
+        send_token_indices=dp[0:b_send].view(torch.int64),
+        send_valid_mask=dp[o_mask:packed_bytes].view(torch.bool),
+        prev_token_row_indices=dp[o_prev:o_rsrc].view(torch.int64),
+        ring_source_row_indices=dp[o_rsrc:o_rreq].view(torch.int64),
+        ring_request_indices=dp[o_rreq:o_roff].view(torch.int64),
+        ring_token_offsets=dp[o_roff:o_mask].view(torch.int64),
     )
 
 

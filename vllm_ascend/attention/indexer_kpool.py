@@ -496,9 +496,31 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         pool_tail = local_visible % self.compress_ratio
         block_table = common_attn_metadata.block_table_tensor[:num_reqs]
         if self.device.type == "npu" and block_table.device == self.device:
-            # Avoid synchronizing with the preceding step's queued compute.
-            row_metadata = torch.stack((active_indices, cum_query_lens, seq_lens, pool_tail)).pin_memory()
-            device_metadata = row_metadata.to(self.device, non_blocking=True)
+            # Avoid synchronizing with the preceding step's queued compute,
+            # and reuse an 8-slot pinned host ring to eliminate per-step aclrtMallocHost.
+            active_n = int(active_indices.numel())
+            dtype = torch.promote_types(
+                torch.result_type(active_indices, cum_query_lens),
+                torch.result_type(seq_lens, pool_tail),
+            )
+            ring = getattr(self, "_row_shard_host_ring", None)
+            if ring is None or ring["dtype"] != dtype or active_n > ring["cap"]:
+                cap = max(active_n, 64)
+                ring = {
+                    "cap": cap,
+                    "dtype": dtype,
+                    "idx": 0,
+                    "slots": [torch.empty((4, cap), dtype=dtype).pin_memory() for _ in range(8)],
+                }
+                self._row_shard_host_ring = ring
+            slot = ring["idx"] & 7
+            ring["idx"] += 1
+            host_buf = ring["slots"][slot][:, :active_n]
+            host_buf[0].copy_(active_indices)
+            host_buf[1].copy_(cum_query_lens)
+            host_buf[2].copy_(seq_lens)
+            host_buf[3].copy_(pool_tail)
+            device_metadata = host_buf.to(self.device, non_blocking=True)
             active_indices, cum_query_lens, seq_lens, pool_tail = device_metadata.unbind(0)
             block_table = block_table.index_select(0, active_indices)
         else:
@@ -638,8 +660,23 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
                 initialize = self._state_table_shapes.get(step) != shape
                 self._state_table_shapes[step] = shape
         if initialize:
-            # This table depends only on shape, so initialize it once.
-            host = torch.empty(shape, dtype=torch.int32, pin_memory=self.device.type != "cpu")
+            # This table depends only on shape; reuse an 8-slot pinned host ring to avoid aclrtMallocHost.
+            total_elems = common.num_reqs * cols
+            if self.device.type != "cpu":
+                sring = getattr(self, "_state_table_host_ring", None)
+                if sring is None or total_elems > sring["cap"]:
+                    cap = max(total_elems, 4096)
+                    sring = {
+                        "cap": cap,
+                        "idx": 0,
+                        "slots": [torch.empty(cap, dtype=torch.int32).pin_memory() for _ in range(8)],
+                    }
+                    self._state_table_host_ring = sring
+                slot = sring["idx"] & 7
+                sring["idx"] += 1
+                host = sring["slots"][slot][:total_elems].view(shape)
+            else:
+                host = torch.empty(shape, dtype=torch.int32)
             rows = torch.arange(1, common.num_reqs + 1, dtype=torch.int32)
             host.copy_((rows + common.num_reqs)[:, None].expand(shape))
             host[:, 0].copy_(rows)

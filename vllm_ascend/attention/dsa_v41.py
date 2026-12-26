@@ -605,10 +605,36 @@ class AscendDSAV41Impl:
             prepared.quantize_done = aux_stream.record_event()
 
     def _project_output(self, attn, output, hidden_states, *, projected):
-        padded = output
+        impl = attn.dsa_attn.dsa_attn.impl
         if output.shape[0] != hidden_states.shape[0]:
+            from vllm_ascend.utils import oproj_tp_enable
+
+            try:
+                oproj_tp = oproj_tp_enable()
+            except RuntimeError:
+                oproj_tp = False
+            par_o = getattr(impl, "_parallel_o_proj", None)
+            uses_weight_switch_collective = (
+                par_o is not None
+                and getattr(par_o, "_weight_switch_enabled", False)
+                and not getattr(par_o, "uses_full_weight", False)
+            )
+            wo_b = getattr(impl, "wo_b", None)
+            if (
+                not oproj_tp
+                and not uses_weight_switch_collective
+                and wo_b is not None
+                and getattr(wo_b, "bias", None) is None
+                and 0 < output.shape[0] < hidden_states.shape[0]
+            ):
+                n = output.shape[0]
+                impl._forward_o_proj(output, projected[:n])
+                projected[n:].zero_()
+                return projected
             padded = F.pad(output, (0, 0, 0, 0, 0, hidden_states.shape[0] - output.shape[0]), value=0.0)
-        attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
+            impl._forward_o_proj(padded, projected)
+            return projected
+        impl._forward_o_proj(output, projected)
         return projected
 
     def _multistream_qkv(
