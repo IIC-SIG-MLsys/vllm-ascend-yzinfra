@@ -23,6 +23,9 @@
     #include "rotary_position_embedding_reg_a_and_b_mixed.h"
     #include "rotary_position_embedding_reg_ab_mixed.h"
 #else
+    #ifndef L2_CACHE_HINT
+    #define L2_CACHE_HINT
+    #endif
     #include "kernel_operator.h"
     #include "kernel_tiling/kernel_tiling.h"
     #include "inplace_partial_rotary_mul.h"
