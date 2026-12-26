@@ -147,8 +147,18 @@ __aicore__ inline void DataCopyPA(LocalTensor<T> &dstTensor,  // l1
     uint32_t curS2Idx = startPos.s2Idx;
     uint32_t blockElementCnt = 32 / sizeof(T);
     while (copyFinishRowCnt < shape.copyRowNum) {
-        uint64_t blockIdOffset = curS2Idx / shape.blockSize; // 获取block table上的索引
-        uint64_t reaminRowCnt = curS2Idx % shape.blockSize;  // 获取在单个块上超出的行数
+        uint64_t blockIdOffset;
+        uint64_t reaminRowCnt;
+        if (shape.blockSize == 128U) {
+            blockIdOffset = curS2Idx >> 7;
+            reaminRowCnt = curS2Idx & 127U;
+        } else if (shape.blockSize == 64U) {
+            blockIdOffset = curS2Idx >> 6;
+            reaminRowCnt = curS2Idx & 63U;
+        } else {
+            blockIdOffset = curS2Idx / shape.blockSize;
+            reaminRowCnt = curS2Idx % shape.blockSize;
+        }
         uint64_t idInBlockTable =
             blockTableGm.GetValue(blockTableBaseOffset + blockIdOffset); // 从block table上的获取编号
         uint32_t copyRowCnt = shape.blockSize - reaminRowCnt;            // 一次只能处理一个Block
@@ -190,8 +200,18 @@ __aicore__ inline void DataCopyPABySlots(LocalTensor<T> &dstTensor, GlobalTensor
         if (logicalIdx < 0) {
             continue;
         }
-        uint64_t blockTableIdx = static_cast<uint64_t>(logicalIdx) / shape.blockSize;
-        uint64_t inBlockIdx = static_cast<uint64_t>(logicalIdx) % shape.blockSize;
+        uint64_t blockTableIdx;
+        uint64_t inBlockIdx;
+        if (shape.blockSize == 128U) {
+            blockTableIdx = static_cast<uint64_t>(logicalIdx) >> 7;
+            inBlockIdx = static_cast<uint64_t>(logicalIdx) & 127U;
+        } else if (shape.blockSize == 64U) {
+            blockTableIdx = static_cast<uint64_t>(logicalIdx) >> 6;
+            inBlockIdx = static_cast<uint64_t>(logicalIdx) & 63U;
+        } else {
+            blockTableIdx = static_cast<uint64_t>(logicalIdx) / shape.blockSize;
+            inBlockIdx = static_cast<uint64_t>(logicalIdx) % shape.blockSize;
+        }
         uint64_t idInBlockTable = blockTableGm.GetValue(blockTableBaseOffset + blockTableIdx);
         uint64_t offset = idInBlockTable * shape.kvStride;
         offset += static_cast<uint64_t>(startPos.n2Idx * shape.headDim * shape.blockSize) + inBlockIdx * shape.headDim +

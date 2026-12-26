@@ -80,22 +80,48 @@ private:
     static constexpr uint32_t L1_EVENT4 = EVENT_ID6;
     static constexpr uint32_t L1_EVENT5 = EVENT_ID7;
     static constexpr uint32_t L1_EVENT6 = EVENT_ID1;
+    static constexpr uint32_t L1_EVENT7 = EVENT_ID0;
 
     // m <> mte1 EventID
     static constexpr uint32_t L0AB_EVENT0 = EVENT_ID3;
     static constexpr uint32_t L0AB_EVENT1 = EVENT_ID4;
+    static constexpr uint32_t L0A_EVENT = EVENT_ID5;
 
-    static constexpr IsResetLoad3dConfig LOAD3DV2_CONFIG = {true, true};                    // isSetFMatrix isSetPadding
+    static constexpr IsResetLoad3dConfig LOAD3DV2_CONFIG = {true, true};                    // fallback
+    static constexpr IsResetLoad3dConfig LOAD3DV2_FAST = {false, false};                    // cached FMatrix/Padding
     static constexpr uint32_t mte21QPIds[4] = {L1_EVENT0, L1_EVENT1, L1_EVENT2, L1_EVENT3}; // mte12复用
-    static constexpr uint32_t mte21KVIds[3] = {L1_EVENT4, L1_EVENT5, L1_EVENT6};
+    static constexpr uint32_t mte21KVIds[4] = {L1_EVENT4, L1_EVENT5, L1_EVENT6, L1_EVENT7};
 
     ConstInfo constInfo{};
 
-    // L1分成3块buf, 用于记录
+    // L1分成4+4块buf (512KB full L1)
     uint32_t qpL1BufIter = 0;
     uint32_t kvL1BufIter = -1;
     uint32_t abL0BufIter = 0;
     uint32_t cL0BufIter = 0;
+
+    // Cached FMatrix registers (FMATRIX_LEFT for A, FMATRIX_RIGHT for B)
+    uint32_t fmatrixLeftH_ = 0U;
+    uint32_t fmatrixRightH_ = 0U;
+    bool l0aDirty_ = false;
+
+    // 2-entry scalar oriBlockTable cache
+    uint32_t paOriCacheBIdx_ = 0xFFFFFFFFU;
+    uint32_t paOriCacheBlk0_ = 0xFFFFFFFFU;
+    uint64_t paOriCachePhys0_ = 0ULL;
+    uint32_t paOriCacheBlk1_ = 0xFFFFFFFFU;
+    uint64_t paOriCachePhys1_ = 0ULL;
+
+    // L1-resident Q (slot 0), ori_kv (slots 2-3), and 50% cmp_kv (bufKVL1[0..3])
+    uint64_t cachedQOffset_ = 0xFFFFFFFFFFFFFFFFULL;
+    uint32_t cachedQMSz_ = 0U;
+    bool oriL1InUse_ = false;
+    uint32_t oriL1CachedLoop_ = 0xFFFFFFFFU;
+    uint32_t oriL1CachedNAlign_ = 0U;
+    bool cmpL1InUse_ = false;
+    uint32_t cmpL1CachedLoop_ = 0xFFFFFFFFU;
+    uint32_t cmpL1CachedNSize_ = 0U;
+    uint32_t cmpL1CachedNL1Loops_ = 0U;
 
     // mm1
     GlobalTensor<Q_T> queryGm;
@@ -150,6 +176,171 @@ private:
                                         uint32_t kSplitSize, uint32_t mSize, uint32_t kSize);
     __aicore__ inline void LoadDataMm1B(LocalTensor<KV_T> &bL0Tensor, LocalTensor<KV_T> &bL1Tensor, uint32_t idx,
                                         uint32_t kSplitSize, uint32_t kSize, uint32_t nSize);
+
+    __aicore__ inline void EnsureFmatrixLeft(uint32_t mAlign)
+    {
+        uint32_t h = mAlign >> 4;
+        if (unlikely(fmatrixLeftH_ != h)) {
+            constexpr uint8_t padList[4] = {0, 0, 0, 255};
+            SetFmatrix(static_cast<uint16_t>(h), static_cast<uint16_t>(16), padList, FmatrixMode::FMATRIX_LEFT);
+            fmatrixLeftH_ = h;
+        }
+    }
+
+    __aicore__ inline void EnsureFmatrixRight(uint32_t kAlign)
+    {
+        uint32_t h = kAlign >> 4;
+        if (unlikely(fmatrixRightH_ != h)) {
+            constexpr uint8_t padList[4] = {0, 0, 0, 255};
+            SetFmatrix(static_cast<uint16_t>(h), static_cast<uint16_t>(16), padList, FmatrixMode::FMATRIX_RIGHT);
+            fmatrixRightH_ = h;
+        }
+    }
+
+    __aicore__ inline uint64_t GetOriPhysBlock(uint32_t bIdx, uint32_t blkIdx)
+    {
+        if (likely(bIdx == paOriCacheBIdx_)) {
+            if (likely(blkIdx == paOriCacheBlk0_)) return paOriCachePhys0_;
+            if (likely(blkIdx == paOriCacheBlk1_)) return paOriCachePhys1_;
+        } else {
+            paOriCacheBIdx_ = bIdx;
+            paOriCacheBlk0_ = 0xFFFFFFFFU;
+            paOriCacheBlk1_ = 0xFFFFFFFFU;
+        }
+        uint64_t phys = static_cast<uint64_t>(
+            oriBlockTableGm.GetValue(static_cast<uint64_t>(bIdx) * constInfo.oriMaxBlockNumPerBatch + blkIdx));
+        paOriCacheBlk0_ = paOriCacheBlk1_;
+        paOriCachePhys0_ = paOriCachePhys1_;
+        paOriCacheBlk1_ = blkIdx;
+        paOriCachePhys1_ = phys;
+        return phys;
+    }
+
+    __aicore__ inline void CopyOriPAToL1Fast(LocalTensor<KV_T> &dstL1, uint32_t bIdx, uint32_t n2Idx,
+                                             uint64_t curS2Offset, uint32_t totalRows, uint32_t rowAlign,
+                                             uint32_t dStart, uint32_t dLen)
+    {
+        uint32_t bs = static_cast<uint32_t>(constInfo.paOriBlockSize);
+        uint32_t copyFinish = 0U;
+        uint64_t n2Base = static_cast<uint64_t>(n2Idx) * constInfo.headDim * bs + dStart;
+        while (copyFinish < totalRows) {
+            uint32_t blkIdx;
+            uint32_t rem;
+            if (likely(bs == 128U)) {
+                blkIdx = static_cast<uint32_t>(curS2Offset >> 7);
+                rem = static_cast<uint32_t>(curS2Offset & 127ULL);
+            } else if (bs == 64U) {
+                blkIdx = static_cast<uint32_t>(curS2Offset >> 6);
+                rem = static_cast<uint32_t>(curS2Offset & 63ULL);
+            } else {
+                blkIdx = static_cast<uint32_t>(curS2Offset / bs);
+                rem = static_cast<uint32_t>(curS2Offset % bs);
+            }
+            uint32_t copyRows = bs - rem;
+            if (copyFinish + copyRows > totalRows) copyRows = totalRows - copyFinish;
+            uint64_t physBlk = GetOriPhysBlock(bIdx, blkIdx);
+            uint64_t gmOff = physBlk * constInfo.oriKvStride0 + n2Base + static_cast<uint64_t>(rem) * constInfo.headDim;
+            LocalTensor<KV_T> kDst = dstL1[copyFinish * 16U];
+            GlobalTensor<KV_T> kSrc = oriKvGm[gmOff];
+            DataCopyGmNDToL1<KV_T>(kDst, kSrc, copyRows, rowAlign, dLen, constInfo.headDim);
+            copyFinish += copyRows;
+            curS2Offset += copyRows;
+        }
+    }
+
+    __aicore__ inline void LoadA3DFast(LocalTensor<KV_T> &aL0, LocalTensor<KV_T> &aL1Src,
+                                       uint32_t mAlign, uint32_t kAlign)
+    {
+        LoadData3DParamsV2<KV_T> pA;
+        pA.l1H = mAlign >> 4;
+        pA.l1W = 16;
+        pA.padList[0] = 0; pA.padList[1] = 0; pA.padList[2] = 0; pA.padList[3] = 255;
+        pA.mExtension = mAlign;
+        pA.kExtension = kAlign;
+        pA.mStartPt = 0;
+        pA.kStartPt = 0;
+        pA.strideW = 1; pA.strideH = 1;
+        pA.filterW = 1; pA.filterSizeW = false;
+        pA.filterH = 1; pA.filterSizeH = false;
+        pA.dilationFilterW = 1; pA.dilationFilterH = 1;
+        pA.enTranspose = 0;
+        pA.fMatrixCtrl = 0;
+        pA.channelSize = kAlign;
+        LoadData<KV_T, LOAD3DV2_FAST>(aL0, aL1Src, pA);
+    }
+
+    __aicore__ inline void LoadBTransFast(LocalTensor<KV_T> &bL0, LocalTensor<KV_T> &bL1Src,
+                                          uint32_t kAlign, uint32_t nAlign)
+    {
+        if (unlikely(kAlign == 16U)) {
+            LoadData2DParams p2;
+            p2.startIndex = 0;
+            p2.repeatTimes = static_cast<uint8_t>(nAlign >> 4);
+            p2.srcStride = 1;
+            p2.dstGap = 0;
+            p2.ifTranspose = true;
+            LoadData(bL0, bL1Src, p2);
+            return;
+        }
+        EnsureFmatrixRight(kAlign);
+        LoadData3DParamsV2<KV_T> pB;
+        pB.l1H = kAlign >> 4;
+        pB.l1W = 16;
+        pB.padList[0] = 0; pB.padList[1] = 0; pB.padList[2] = 0; pB.padList[3] = 255;
+        pB.mExtension = kAlign;
+        pB.kExtension = nAlign;
+        pB.mStartPt = 0;
+        pB.kStartPt = 0;
+        pB.strideW = 1; pB.strideH = 1;
+        pB.filterW = 1; pB.filterSizeW = false;
+        pB.filterH = 1; pB.filterSizeH = false;
+        pB.dilationFilterW = 1; pB.dilationFilterH = 1;
+        pB.enTranspose = 1;
+        pB.fMatrixCtrl = 1;
+        pB.channelSize = nAlign;
+        LoadData<KV_T, LOAD3DV2_FAST>(bL0, bL1Src, pB);
+    }
+
+    __aicore__ inline void FixpipeOut(const GlobalTensor<MM_OUT_T> &dst, LocalTensor<MM_OUT_T> &cL0,
+                                      uint32_t mAlign, uint32_t nAlign, uint32_t dstStride)
+    {
+        FixpipeParamsV220 fixParams;
+        fixParams.nSize = nAlign;
+        fixParams.mSize = mAlign;
+        fixParams.srcStride = mAlign;
+        fixParams.dstStride = dstStride;
+        fixParams.ndNum = 1;
+        fixParams.unitFlag = 0b11;
+        Fixpipe(dst, cL0, fixParams);
+    }
+
+    __aicore__ inline void ReleaseOriL1Cache()
+    {
+        if (oriL1InUse_) {
+            SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[2]);
+            SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[3]);
+            oriL1InUse_ = false;
+        }
+    }
+
+    __aicore__ inline void ReleaseCmpL1Cache()
+    {
+        if (cmpL1InUse_) {
+            for (uint32_t t = 0U; t < cmpL1CachedNL1Loops_; ++t) {
+                SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[t]);
+            }
+            cmpL1InUse_ = false;
+        }
+    }
+
+    __aicore__ inline void DrainL0AForFallback()
+    {
+        if (unlikely(l0aDirty_)) {
+            WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
+            SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+            l0aDirty_ = false;
+        }
+    }
 };
 
 template <typename SMLAT>
@@ -198,7 +389,7 @@ __aicore__ inline void SMLACubeBlock<SMLAT>::InitBuffers(TPipe *pipe)
 {
     pipe->InitBuffer(bufQPL1, L1_BLOCK_SIZE * 4);
     l1QPTensor = bufQPL1.Get<Q_T>();
-    pipe->InitBuffer(bufKVL1, L1_BLOCK_SIZE * 3);
+    pipe->InitBuffer(bufKVL1, L1_BLOCK_SIZE * 4);
     l1KVTensor = bufKVL1.Get<KV_T>();
 
     // L0A
@@ -222,13 +413,18 @@ __aicore__ inline void SMLACubeBlock<SMLAT>::AllocEventID()
     SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT4);
     SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT5);
     SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT6);
+    SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT7);
     SetFlag<HardEvent::M_MTE1>(L0AB_EVENT0);
     SetFlag<HardEvent::M_MTE1>(L0AB_EVENT1);
+    SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+    SetLoadDataPaddingValue<KV_T>(static_cast<KV_T>(0));
 }
 
 template <typename SMLAT>
 __aicore__ inline void SMLACubeBlock<SMLAT>::FreeEventID()
 {
+    ReleaseOriL1Cache();
+    ReleaseCmpL1Cache();
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT0);
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT1);
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT2);
@@ -236,8 +432,10 @@ __aicore__ inline void SMLACubeBlock<SMLAT>::FreeEventID()
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT4);
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT5);
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT6);
+    WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT7);
     WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT0);
     WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT1);
+    WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
 }
 
 template <typename SMLAT>
@@ -348,6 +546,304 @@ __aicore__ inline void SMLACubeBlock<SMLAT>::ComputeMm1(const RunInfo &info, con
     LocalTensor<KV_T> bL1Tensor;
     uint32_t ka = 0, kb = 0;
 
+    if (constInfo.mBaseSize <= 64U && mL1Loops == 1U && constInfo.headDim == 512U) {
+        uint32_t mL1Size = mSize;
+        uint32_t mL1SizeAlign = SMLAAlign(mL1Size, 16U);
+        uint64_t qKey = info.tensorAOffset + static_cast<uint64_t>(mSplitInfo.nBufferStartM) * constInfo.headDim;
+        bool needLoadQ = (qKey != cachedQOffset_ || mL1Size != cachedQMSz_);
+        LocalTensor<Q_T> qL1 = l1QPTensor[0];
+        if (needLoadQ) {
+            WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+            CopyInMm1AToL1(qL1, info, mSplitInfo.nBufferStartM, mL1Size, 512U, 0U);
+            SetFlag<HardEvent::MTE2_MTE1>(mte21QPIds[0]);
+            cachedQOffset_ = qKey;
+            cachedQMSz_ = mL1Size;
+        }
+        EnsureFmatrixLeft(mL1SizeAlign);
+
+        // Path A: ori_kv (<= 128 rows) cached in bufQPL1 slots 2-3 (128KB contiguous) via single dValue=512 DMA
+        if (info.isOriOnly && nSize > 0U && nSize <= 128U && !oriL1InUse_) {
+            uint32_t nL1Size = nSize;
+            uint32_t nL1SizeAlign = SMLAAlign(nL1Size, 16U);
+            LocalTensor<KV_T> oriL1 = l1QPTensor[2U * L1_BLOCK_OFFSET];
+            WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[2]);
+            WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[3]);
+            if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
+                uint64_t curS2Offset = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize + info.s2StartPoint;
+                CopyOriPAToL1Fast(oriL1, info.bIdx, info.n2Idx, curS2Offset, nL1Size, nL1SizeAlign, 0U, 512U);
+            } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::BSND) {
+                Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(nL1Size), static_cast<uint16_t>(512U), 0,
+                                      static_cast<uint16_t>(constInfo.headDim), static_cast<uint16_t>(nL1SizeAlign), 1, 0};
+                uint32_t seqStride = constInfo.kvHeadNum * constInfo.headDim;
+                uint64_t batchStride = (constInfo.oriKvStride0 == 0) ?
+                    static_cast<uint64_t>(constInfo.kvSeqSize) * seqStride : constInfo.oriKvStride0;
+                uint64_t curS2 = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize + info.s2StartPoint;
+                uint64_t offset = (uint64_t)info.bIdx * batchStride + curS2 * seqStride +
+                                  (uint64_t)info.n2Idx * constInfo.headDim;
+                DataCopy(oriL1, oriKvGm[offset], nd2nzPara);
+            } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::TND) {
+                uint64_t curS2Offset = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize + info.s2StartPoint;
+                Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(nL1Size), static_cast<uint16_t>(512U), 0,
+                                      static_cast<uint16_t>(constInfo.headDim),
+                                      static_cast<uint16_t>(nL1SizeAlign), 1, 0};
+                DataCopy(oriL1, oriKvGm[info.tensorBOffset + curS2Offset * constInfo.headDim], nd2nzPara);
+            }
+            SetFlag<HardEvent::MTE2_MTE1>(mte21QPIds[2]);
+            if (needLoadQ) WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[0]);
+            WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[2]);
+            WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
+
+            uint32_t cSlot = cL0BufIter & 1U;
+            LocalTensor cL0Tensor = cL0TensorPingPong[cSlot * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+            for (uint32_t k = 0U; k < 4U; ++k) {
+                WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[k * 8192U];
+                LocalTensor<KV_T> aL1Src = qL1[k * mL1SizeAlign * 128U];
+                LoadA3DFast(aL0Tensor, aL1Src, mL1SizeAlign, 128U);
+                LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                LoadDataMm1B(bL0Tensor, oriL1, k, 128U, 128U, nL1SizeAlign);
+                SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+                WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+                MmadParams mmadParams;
+                mmadParams.m = mL1SizeAlign;
+                mmadParams.n = nL1SizeAlign;
+                mmadParams.k = 128U;
+                mmadParams.cmatrixInitVal = (k == 0U);
+                mmadParams.cmatrixSource = false;
+                mmadParams.unitFlag = (k == 3U) ? 0b11 : 0b10;
+                Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+                if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+                SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                abL0BufIter++;
+            }
+            SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+            l0aDirty_ = true;
+            FixpipeOut(mm1ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.mmResUbSize +
+                                static_cast<uint64_t>(mSplitInfo.nBufferStartM) * info.actualSingleProcessSInnerSizeAlign],
+                       cL0Tensor, mL1SizeAlign, nL1SizeAlign, info.actualSingleProcessSInnerSizeAlign);
+
+            oriL1InUse_ = true;
+            oriL1CachedLoop_ = info.loop;
+            oriL1CachedNAlign_ = nL1SizeAlign;
+            if (!needLoadQ) WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+            SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+            cL0BufIter++;
+            return;
+        }
+
+        // Path B: cmp_kv (<= 512 rows, 1..4 tiles) -> 50% L1-resident + TRUE 2-stage software-pipelined prefetch!
+        if (!info.isOriOnly && nSize > 0U && nSize <= 512U) {
+            ReleaseCmpL1Cache();
+            if (needLoadQ) WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[0]);
+            WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
+
+            uint64_t mergeBase = static_cast<uint64_t>(info.cmpLoop % MERGE_CACHE_GM_BUF_NUM) * 512ULL * 512ULL;
+            LocalTensor<KV_T> kvHalf1 = l1QPTensor[1U * L1_BLOCK_OFFSET];
+
+            // Pre-issue nL1 = 0 dims 0..255 into bufKVL1[0]
+            {
+                uint32_t sz0 = (nL1Loops == 1U) ? nSize : N_SPLIT_SIZE;
+                uint32_t sz0Align = SMLAAlign(sz0, 16U);
+                Nd2NzParams nd0{1, static_cast<uint16_t>(sz0), 256U, 0, 512U, static_cast<uint16_t>(sz0Align), 1, 0};
+                WaitFlag<HardEvent::MTE1_MTE2>(mte21KVIds[0]);
+                DataCopy(l1KVTensor[0], kvMergeGm_[mergeBase], nd0);
+                SetFlag<HardEvent::MTE2_MTE1>(mte21KVIds[0]);
+            }
+
+            for (uint32_t nL1 = 0U; nL1 < nL1Loops; ++nL1) {
+                uint32_t nL1Size = (nL1 == (nL1Loops - 1U)) ? (nSize - (nL1Loops - 1U) * N_SPLIT_SIZE) : N_SPLIT_SIZE;
+                uint32_t nL1SizeAlign = SMLAAlign(nL1Size, 16U);
+                LocalTensor<KV_T> kvHalf0 = l1KVTensor[nL1 * L1_BLOCK_OFFSET];
+
+                // Issue dims 256..511 for current nL1 into bufQPL1[1] (overlaps with k=0,1 compute!)
+                Nd2NzParams nd1{1, static_cast<uint16_t>(nL1Size), 256U, 0, 512U, static_cast<uint16_t>(nL1SizeAlign), 1, 0};
+                WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[1]);
+                DataCopy(kvHalf1, kvMergeGm_[mergeBase + static_cast<uint64_t>(nL1) * N_SPLIT_SIZE * 512ULL + 256ULL], nd1);
+                SetFlag<HardEvent::MTE2_MTE1>(mte21QPIds[1]);
+
+                uint32_t cSlot = cL0BufIter & 1U;
+                LocalTensor cL0Tensor = cL0TensorPingPong[cSlot * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+
+                // Compute k = 0, 1 (dims 0..255 from pinned bufKVL1[nL1])
+                WaitFlag<HardEvent::MTE2_MTE1>(mte21KVIds[nL1]);
+                for (uint32_t kL0 = 0U; kL0 < 2U; ++kL0) {
+                    WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[kL0 * 8192U];
+                    if (nL1 == 0U) {
+                        LocalTensor<KV_T> aL1Src = qL1[kL0 * mL1SizeAlign * 128U];
+                        LoadA3DFast(aL0Tensor, aL1Src, mL1SizeAlign, 128U);
+                    }
+                    LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                    LoadDataMm1B(bL0Tensor, kvHalf0, kL0, 128U, 128U, nL1SizeAlign);
+                    SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+                    WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+                    MmadParams mmadParams;
+                    mmadParams.m = mL1SizeAlign;
+                    mmadParams.n = nL1SizeAlign;
+                    mmadParams.k = 128U;
+                    mmadParams.cmatrixInitVal = (kL0 == 0U);
+                    mmadParams.cmatrixSource = false;
+                    mmadParams.unitFlag = 0b10;
+                    Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+                    if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+                    SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    abL0BufIter++;
+                }
+
+                // Prefetch NEXT tile's dims 0..255 into bufKVL1[nL1+1] while k=2,3 computes!
+                if (nL1 + 1U < nL1Loops) {
+                    uint32_t nxt = nL1 + 1U;
+                    uint32_t nxtSz = (nxt == (nL1Loops - 1U)) ? (nSize - nxt * N_SPLIT_SIZE) : N_SPLIT_SIZE;
+                    uint32_t nxtSzAlign = SMLAAlign(nxtSz, 16U);
+                    Nd2NzParams ndNxt{1, static_cast<uint16_t>(nxtSz), 256U, 0, 512U, static_cast<uint16_t>(nxtSzAlign), 1, 0};
+                    WaitFlag<HardEvent::MTE1_MTE2>(mte21KVIds[nxt]);
+                    DataCopy(l1KVTensor[nxt * L1_BLOCK_OFFSET],
+                             kvMergeGm_[mergeBase + static_cast<uint64_t>(nxt) * N_SPLIT_SIZE * 512ULL], ndNxt);
+                    SetFlag<HardEvent::MTE2_MTE1>(mte21KVIds[nxt]);
+                }
+
+                // Compute k = 2, 3 (dims 256..511 from kvHalf1)
+                WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[1]);
+                for (uint32_t kL0 = 0U; kL0 < 2U; ++kL0) {
+                    uint32_t k = 2U + kL0;
+                    WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[k * 8192U];
+                    if (nL1 == 0U) {
+                        LocalTensor<KV_T> aL1Src = qL1[k * mL1SizeAlign * 128U];
+                        LoadA3DFast(aL0Tensor, aL1Src, mL1SizeAlign, 128U);
+                    }
+                    LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                    LoadDataMm1B(bL0Tensor, kvHalf1, kL0, 128U, 128U, nL1SizeAlign);
+                    SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+                    WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+                    MmadParams mmadParams;
+                    mmadParams.m = mL1SizeAlign;
+                    mmadParams.n = nL1SizeAlign;
+                    mmadParams.k = 128U;
+                    mmadParams.cmatrixInitVal = false;
+                    mmadParams.cmatrixSource = false;
+                    mmadParams.unitFlag = (kL0 == 1U) ? 0b11 : 0b10;
+                    Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+                    if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+                    SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    abL0BufIter++;
+                }
+                SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[1]);
+
+                FixpipeOut(mm1ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.mmResUbSize + nL1 * N_SPLIT_SIZE +
+                                    static_cast<uint64_t>(mSplitInfo.nBufferStartM) * info.actualSingleProcessSInnerSizeAlign],
+                           cL0Tensor, mL1SizeAlign, nL1SizeAlign, info.actualSingleProcessSInnerSizeAlign);
+                cL0BufIter++;
+            }
+            SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+            l0aDirty_ = true;
+
+            cmpL1InUse_ = true;
+            cmpL1CachedLoop_ = info.loop;
+            cmpL1CachedNSize_ = nSize;
+            cmpL1CachedNL1Loops_ = nL1Loops;
+            if (!needLoadQ) WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+            SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+            return;
+        }
+
+        // Path C: rare fallback (ori_len > 128 or 2nd consecutive ori with mBaseSize <= 64)
+        ReleaseCmpL1Cache();
+        if (needLoadQ) WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[0]);
+        WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
+        for (uint32_t nL1 = 0U; nL1 < nL1Loops; ++nL1) {
+            uint32_t nL1Size = (nL1 == (nL1Loops - 1U)) ? (nSize - (nL1Loops - 1U) * N_SPLIT_SIZE) : N_SPLIT_SIZE;
+            uint32_t nL1SizeAlign = SMLAAlign(nL1Size, 16U);
+            uint32_t cSlot = cL0BufIter & 1U;
+            LocalTensor cL0Tensor = cL0TensorPingPong[cSlot * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+            for (uint32_t kL1 = 0U; kL1 < 2U; ++kL1) {
+                kvL1BufIter++;
+                uint32_t kbIdx = kvL1BufIter & 3U;
+                LocalTensor<KV_T> bL1Tensor = l1KVTensor[kbIdx * L1_BLOCK_OFFSET];
+                WaitFlag<HardEvent::MTE1_MTE2>(mte21KVIds[kbIdx]);
+                if (info.isOriOnly) {
+                    if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
+                        uint64_t curS2Offset = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize +
+                                               info.s2StartPoint + nL1 * N_SPLIT_SIZE;
+                        CopyOriPAToL1Fast(bL1Tensor, info.bIdx, info.n2Idx, curS2Offset, nL1Size, nL1SizeAlign,
+                                          kL1 * D_SPLIT_SIZE, D_SPLIT_SIZE);
+                    } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::BSND) {
+                        Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(nL1Size), static_cast<uint16_t>(D_SPLIT_SIZE), 0,
+                                              static_cast<uint16_t>(constInfo.headDim), static_cast<uint16_t>(nL1SizeAlign), 1, 0};
+                        uint32_t seqStride = constInfo.kvHeadNum * constInfo.headDim;
+                        uint64_t batchStride = (constInfo.oriKvStride0 == 0) ?
+                            static_cast<uint64_t>(constInfo.kvSeqSize) * seqStride : constInfo.oriKvStride0;
+                        uint64_t curS2 = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize +
+                                         info.s2StartPoint + nL1 * N_SPLIT_SIZE;
+                        uint64_t offset = (uint64_t)info.bIdx * batchStride + curS2 * seqStride +
+                                          (uint64_t)info.n2Idx * constInfo.headDim + kL1 * D_SPLIT_SIZE;
+                        DataCopy(bL1Tensor, oriKvGm[offset], nd2nzPara);
+                    } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::TND) {
+                        uint64_t curS2Offset = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize +
+                                               info.s2StartPoint + nL1 * N_SPLIT_SIZE;
+                        Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(nL1Size), static_cast<uint16_t>(D_SPLIT_SIZE), 0,
+                                              static_cast<uint16_t>(constInfo.headDim),
+                                              static_cast<uint16_t>(nL1SizeAlign), 1, 0};
+                        DataCopy(bL1Tensor, oriKvGm[info.tensorBOffset + curS2Offset * constInfo.headDim + kL1 * D_SPLIT_SIZE], nd2nzPara);
+                    }
+                } else {
+                    Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(nL1Size), static_cast<uint16_t>(D_SPLIT_SIZE), 0,
+                                          static_cast<uint16_t>(kSize), static_cast<uint16_t>(nL1SizeAlign), 1, 0};
+                    DataCopy(bL1Tensor,
+                             kvMergeGm_[static_cast<uint64_t>(info.cmpLoop % MERGE_CACHE_GM_BUF_NUM) * 512ULL * 512ULL +
+                                        static_cast<uint64_t>(nL1) * N_SPLIT_SIZE * constInfo.headDim + kL1 * D_SPLIT_SIZE],
+                             nd2nzPara);
+                }
+                SetFlag<HardEvent::MTE2_MTE1>(mte21KVIds[kbIdx]);
+                WaitFlag<HardEvent::MTE2_MTE1>(mte21KVIds[kbIdx]);
+
+                for (uint32_t kL0 = 0U; kL0 < 2U; ++kL0) {
+                    uint32_t k = kL1 * 2U + kL0;
+                    WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[k * 8192U];
+                    if (nL1 == 0U) {
+                        LocalTensor<KV_T> aL1Src = qL1[k * mL1SizeAlign * 128U];
+                        LoadA3DFast(aL0Tensor, aL1Src, mL1SizeAlign, 128U);
+                    }
+                    LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                    LoadDataMm1B(bL0Tensor, bL1Tensor, kL0, 128U, 128U, nL1SizeAlign);
+                    SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+                    WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+                    MmadParams mmadParams;
+                    mmadParams.m = mL1SizeAlign;
+                    mmadParams.n = nL1SizeAlign;
+                    mmadParams.k = 128U;
+                    mmadParams.cmatrixInitVal = (k == 0U);
+                    mmadParams.cmatrixSource = false;
+                    mmadParams.unitFlag = (k == 3U) ? 0b11 : 0b10;
+                    Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+                    if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+                    SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    abL0BufIter++;
+                }
+                SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[kbIdx]);
+            }
+            FixpipeOut(mm1ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.mmResUbSize + nL1 * N_SPLIT_SIZE +
+                                static_cast<uint64_t>(mSplitInfo.nBufferStartM) * info.actualSingleProcessSInnerSizeAlign],
+                       cL0Tensor, mL1SizeAlign, nL1SizeAlign, info.actualSingleProcessSInnerSizeAlign);
+            cL0BufIter++;
+        }
+        SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+        l0aDirty_ = true;
+        if (!needLoadQ) WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+        SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+        return;
+    }
+
+    fmatrixLeftH_ = 0U;
+    fmatrixRightH_ = 0U;
+    ReleaseOriL1Cache();
+    ReleaseCmpL1Cache();
+    DrainL0AForFallback();
     // L1 切n切k
     for (uint32_t nL1 = 0; nL1 < nL1Loops; nL1++) {
         if (nL1 == (nL1Loops - 1)) {
@@ -596,9 +1092,312 @@ __aicore__ inline void SMLACubeBlock<SMLAT>::ComputeMm2(const RunInfo &info, con
     LocalTensor<KV_T> bL1Tensor;
     LocalTensor<KV_T> subvTensor;
 
-    // ka表示左矩阵4buf选择哪一块buf, kb表示右矩阵3buf选择哪一块buf
+    // ka表示左矩阵4buf选择哪一块buf, kb表示右矩阵4buf选择哪一块buf
     uint32_t ka = 0, kb = 0;
     uint32_t mBaseIdx = qpL1BufIter;
+
+    if (constInfo.mBaseSize <= 64U && mL1Loops == 1U && constInfo.headDim == 512U && kSize > 0U && kSize <= 512U) {
+        uint32_t mL1Size = mSize;
+        uint32_t mL1SizeAlign = SMLAAlign(mL1Size, 16U);
+        LocalTensor<KV_T> pL1 = l1QPTensor[1U * L1_BLOCK_OFFSET];
+        WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[1]);
+        CopyInMm2AToL1(pL1, info, mSplitInfo.nBufferStartM, mL1Size, kSize, 0U);
+        SetFlag<HardEvent::MTE2_MTE1>(mte21QPIds[1]);
+        EnsureFmatrixLeft(mL1SizeAlign);
+
+        // Path A: ZERO-MTE2 L1 hit for ori_kv + L0A-resident P_ori
+        if (oriL1InUse_ && info.isOriOnly && info.loop == oriL1CachedLoop_) {
+            WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[1]);
+            uint32_t kL0Size = kSize;
+            uint32_t kL0SizeAlign = oriL1CachedNAlign_;
+            WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
+            LocalTensor<KV_T> oriL1 = l1QPTensor[2U * L1_BLOCK_OFFSET];
+            LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[0];
+            for (uint32_t nL1 = 0U; nL1 < 4U; ++nL1) {
+                uint32_t cSlot = cL0BufIter & 1U;
+                LocalTensor cL0Tensor = cL0TensorPingPong[cSlot * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+                LocalTensor<KV_T> bL1Src = oriL1[nL1 * kL0SizeAlign * 128U];
+                WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                LoadBTransFast(bL0Tensor, bL1Src, kL0SizeAlign, 128U);
+                if (nL1 == 0U) {
+                    LoadA3DFast(aL0Tensor, pL1, mL1SizeAlign, kL0SizeAlign);
+                }
+                SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+                WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+                MmadParams mmadParams;
+                mmadParams.m = mL1SizeAlign;
+                mmadParams.n = 128U;
+                mmadParams.k = kL0Size;
+                mmadParams.cmatrixInitVal = true;
+                mmadParams.cmatrixSource = false;
+                mmadParams.unitFlag = 0b11;
+                Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+                if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+                SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                abL0BufIter++;
+
+                FixpipeOut(mm2ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.bmm2ResUbSize +
+                                    static_cast<uint64_t>(mSplitInfo.nBufferStartM) * nSize + nL1 * N_SPLIT_SIZE],
+                           cL0Tensor, mL1SizeAlign, 128U, nSize);
+                cL0BufIter++;
+            }
+            SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+            l0aDirty_ = true;
+            SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[1]);
+            ReleaseOriL1Cache();
+            return;
+        }
+
+        // Path B: 50% ZERO-MTE2 L1 hit for cmp_kv + Pipelined 256-col Reload + Full-L0A P
+        if (cmpL1InUse_ && !info.isOriOnly && info.loop == cmpL1CachedLoop_ && kSize == cmpL1CachedNSize_) {
+            WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[1]);
+            WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
+            uint32_t kChunks = cmpL1CachedNL1Loops_;
+            uint64_t mergeBase = static_cast<uint64_t>(info.cmpLoop % MERGE_CACHE_GM_BUF_NUM) * 512ULL * 512ULL;
+
+            // nL1 = 0 (dims 0..127)
+            {
+                uint32_t cSlot = cL0BufIter & 1U;
+                LocalTensor cL0Tensor = cL0TensorPingPong[cSlot * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+                for (uint32_t t = 0U; t < kChunks; ++t) {
+                    uint32_t kL0Sz = (t == (kChunks - 1U)) ? (kSize - t * 128U) : 128U;
+                    uint32_t kL0SzAlign = SMLAAlign(kL0Sz, 16U);
+                    WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                    LocalTensor<KV_T> bL1Src = l1KVTensor[t * L1_BLOCK_OFFSET];
+                    LoadBTransFast(bL0Tensor, bL1Src, kL0SzAlign, 128U);
+                    LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[t * 8192U];
+                    LocalTensor<KV_T> aL1Src = pL1[t * 128U * mL1SizeAlign];
+                    LoadA3DFast(aL0Tensor, aL1Src, mL1SizeAlign, kL0SzAlign);
+                    SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+                    WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+                    MmadParams mmadParams;
+                    mmadParams.m = mL1SizeAlign;
+                    mmadParams.n = 128U;
+                    mmadParams.k = kL0Sz;
+                    mmadParams.cmatrixInitVal = (t == 0U);
+                    mmadParams.cmatrixSource = false;
+                    mmadParams.unitFlag = (t == (kChunks - 1U)) ? 0b11 : 0b10;
+                    Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+                    if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+                    SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    abL0BufIter++;
+                }
+                SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[1]);
+                FixpipeOut(mm2ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.bmm2ResUbSize +
+                                    static_cast<uint64_t>(mSplitInfo.nBufferStartM) * nSize],
+                           cL0Tensor, mL1SizeAlign, 128U, nSize);
+                cL0BufIter++;
+            }
+
+            // nL1 = 1 (dims 128..255) + async prefetch dims 256..511 into bufKVL1[t]
+            {
+                uint32_t cSlot = cL0BufIter & 1U;
+                LocalTensor cL0Tensor = cL0TensorPingPong[cSlot * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+                for (uint32_t t = 0U; t < kChunks; ++t) {
+                    uint32_t kL0Sz = (t == (kChunks - 1U)) ? (kSize - t * 128U) : 128U;
+                    uint32_t kL0SzAlign = SMLAAlign(kL0Sz, 16U);
+                    WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                    LocalTensor<KV_T> bL1Src = l1KVTensor[t * L1_BLOCK_OFFSET + kL0SzAlign * 128U];
+                    LoadBTransFast(bL0Tensor, bL1Src, kL0SzAlign, 128U);
+                    SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[t]);
+
+                    WaitFlag<HardEvent::MTE1_MTE2>(mte21KVIds[t]);
+                    Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(kL0Sz), 256U, 0, 512U, static_cast<uint16_t>(kL0SzAlign), 1, 0};
+                    DataCopy(l1KVTensor[t * L1_BLOCK_OFFSET],
+                             kvMergeGm_[mergeBase + static_cast<uint64_t>(t) * 128ULL * 512ULL + 256ULL], nd2nzPara);
+                    SetFlag<HardEvent::MTE2_MTE1>(mte21KVIds[t]);
+
+                    LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[t * 8192U];
+                    SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+                    WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+                    MmadParams mmadParams;
+                    mmadParams.m = mL1SizeAlign;
+                    mmadParams.n = 128U;
+                    mmadParams.k = kL0Sz;
+                    mmadParams.cmatrixInitVal = (t == 0U);
+                    mmadParams.cmatrixSource = false;
+                    mmadParams.unitFlag = (t == (kChunks - 1U)) ? 0b11 : 0b10;
+                    Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+                    if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+                    SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    abL0BufIter++;
+                }
+                FixpipeOut(mm2ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.bmm2ResUbSize +
+                                    static_cast<uint64_t>(mSplitInfo.nBufferStartM) * nSize + 128U],
+                           cL0Tensor, mL1SizeAlign, 128U, nSize);
+                cL0BufIter++;
+            }
+
+            // nL1 = 2 (dims 256..383)
+            {
+                uint32_t cSlot = cL0BufIter & 1U;
+                LocalTensor cL0Tensor = cL0TensorPingPong[cSlot * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+                for (uint32_t t = 0U; t < kChunks; ++t) {
+                    uint32_t kL0Sz = (t == (kChunks - 1U)) ? (kSize - t * 128U) : 128U;
+                    uint32_t kL0SzAlign = SMLAAlign(kL0Sz, 16U);
+                    WaitFlag<HardEvent::MTE2_MTE1>(mte21KVIds[t]);
+                    WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                    LocalTensor<KV_T> bL1Src = l1KVTensor[t * L1_BLOCK_OFFSET];
+                    LoadBTransFast(bL0Tensor, bL1Src, kL0SzAlign, 128U);
+                    LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[t * 8192U];
+                    SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+                    WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+                    MmadParams mmadParams;
+                    mmadParams.m = mL1SizeAlign;
+                    mmadParams.n = 128U;
+                    mmadParams.k = kL0Sz;
+                    mmadParams.cmatrixInitVal = (t == 0U);
+                    mmadParams.cmatrixSource = false;
+                    mmadParams.unitFlag = (t == (kChunks - 1U)) ? 0b11 : 0b10;
+                    Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+                    if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+                    SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    abL0BufIter++;
+                }
+                FixpipeOut(mm2ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.bmm2ResUbSize +
+                                    static_cast<uint64_t>(mSplitInfo.nBufferStartM) * nSize + 256U],
+                           cL0Tensor, mL1SizeAlign, 128U, nSize);
+                cL0BufIter++;
+            }
+
+            // nL1 = 3 (dims 384..511)
+            {
+                uint32_t cSlot = cL0BufIter & 1U;
+                LocalTensor cL0Tensor = cL0TensorPingPong[cSlot * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+                for (uint32_t t = 0U; t < kChunks; ++t) {
+                    uint32_t kL0Sz = (t == (kChunks - 1U)) ? (kSize - t * 128U) : 128U;
+                    uint32_t kL0SzAlign = SMLAAlign(kL0Sz, 16U);
+                    WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                    LocalTensor<KV_T> bL1Src = l1KVTensor[t * L1_BLOCK_OFFSET + kL0SzAlign * 128U];
+                    LoadBTransFast(bL0Tensor, bL1Src, kL0SzAlign, 128U);
+                    SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[t]);
+                    LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[t * 8192U];
+                    SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+                    WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+                    MmadParams mmadParams;
+                    mmadParams.m = mL1SizeAlign;
+                    mmadParams.n = 128U;
+                    mmadParams.k = kL0Sz;
+                    mmadParams.cmatrixInitVal = (t == 0U);
+                    mmadParams.cmatrixSource = false;
+                    mmadParams.unitFlag = (t == (kChunks - 1U)) ? 0b11 : 0b10;
+                    Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+                    if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+                    SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                    abL0BufIter++;
+                }
+                FixpipeOut(mm2ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.bmm2ResUbSize +
+                                    static_cast<uint64_t>(mSplitInfo.nBufferStartM) * nSize + 384U],
+                           cL0Tensor, mL1SizeAlign, 128U, nSize);
+                cL0BufIter++;
+            }
+
+            SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+            l0aDirty_ = true;
+            cmpL1InUse_ = false;
+            return;
+        }
+
+        // Path C: fallback when cache wasn't populated
+        ReleaseCmpL1Cache();
+        WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[1]);
+        WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
+        uint32_t kChunks = (kSize + 127U) / 128U;
+        for (uint32_t nL1 = 0U; nL1 < 4U; ++nL1) {
+            uint32_t cSlot = cL0BufIter & 1U;
+            LocalTensor cL0Tensor = cL0TensorPingPong[cSlot * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+            for (uint32_t t = 0U; t < kChunks; ++t) {
+                uint32_t kL0Sz = (t == (kChunks - 1U)) ? (kSize - t * 128U) : 128U;
+                uint32_t kL0SzAlign = SMLAAlign(kL0Sz, 16U);
+                kvL1BufIter++;
+                uint32_t kbIdx = kvL1BufIter & 3U;
+                LocalTensor<KV_T> bL1Tensor = l1KVTensor[kbIdx * L1_BLOCK_OFFSET];
+                WaitFlag<HardEvent::MTE1_MTE2>(mte21KVIds[kbIdx]);
+                if (info.isOriOnly) {
+                    if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
+                        uint64_t curS2Offset = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize +
+                                               info.s2StartPoint + t * 128U;
+                        CopyOriPAToL1Fast(bL1Tensor, info.bIdx, info.n2Idx, curS2Offset, kL0Sz, kL0SzAlign,
+                                          nL1 * N_SPLIT_SIZE, N_SPLIT_SIZE);
+                    } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::BSND) {
+                        Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(kL0Sz), static_cast<uint16_t>(N_SPLIT_SIZE), 0,
+                                              static_cast<uint16_t>(constInfo.headDim), static_cast<uint16_t>(kL0SzAlign), 1, 0};
+                        uint32_t seqStride = constInfo.kvHeadNum * constInfo.headDim;
+                        uint64_t batchStride = (constInfo.oriKvStride0 == 0) ?
+                            static_cast<uint64_t>(constInfo.kvSeqSize) * seqStride : constInfo.oriKvStride0;
+                        uint64_t curS2 = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize +
+                                         info.s2StartPoint + t * 128U;
+                        DataCopy(bL1Tensor, oriKvGm[(uint64_t)info.bIdx * batchStride + curS2 * seqStride +
+                                                    (uint64_t)info.n2Idx * constInfo.headDim + nL1 * N_SPLIT_SIZE], nd2nzPara);
+                    } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::TND) {
+                        uint64_t curS2 = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize +
+                                         info.s2StartPoint + t * 128U;
+                        Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(kL0Sz), static_cast<uint16_t>(N_SPLIT_SIZE), 0,
+                                              static_cast<uint16_t>(constInfo.headDim),
+                                              static_cast<uint16_t>(kL0SzAlign), 1, 0};
+                        DataCopy(bL1Tensor, oriKvGm[info.tensorBOffset + curS2 * constInfo.headDim + nL1 * N_SPLIT_SIZE], nd2nzPara);
+                    }
+                } else {
+                    Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(kL0Sz), static_cast<uint16_t>(N_SPLIT_SIZE), 0,
+                                          static_cast<uint16_t>(constInfo.headDim), static_cast<uint16_t>(kL0SzAlign), 1, 0};
+                    DataCopy(bL1Tensor,
+                             kvMergeGm_[static_cast<uint64_t>(info.cmpLoop % MERGE_CACHE_GM_BUF_NUM) * 512ULL * 512ULL +
+                                        static_cast<uint64_t>(t) * 128ULL * constInfo.headDim + nL1 * N_SPLIT_SIZE],
+                             nd2nzPara);
+                }
+                SetFlag<HardEvent::MTE2_MTE1>(mte21KVIds[kbIdx]);
+                WaitFlag<HardEvent::MTE2_MTE1>(mte21KVIds[kbIdx]);
+
+                WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                LoadBTransFast(bL0Tensor, bL1Tensor, kL0SzAlign, 128U);
+                LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[t * 8192U];
+                if (nL1 == 0U) {
+                    LocalTensor<KV_T> aL1Src = pL1[t * 128U * mL1SizeAlign];
+                    LoadA3DFast(aL0Tensor, aL1Src, mL1SizeAlign, kL0SzAlign);
+                }
+                SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[kbIdx]);
+                SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+                WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+                MmadParams mmadParams;
+                mmadParams.m = mL1SizeAlign;
+                mmadParams.n = 128U;
+                mmadParams.k = kL0Sz;
+                mmadParams.cmatrixInitVal = (t == 0U);
+                mmadParams.cmatrixSource = false;
+                mmadParams.unitFlag = (t == (kChunks - 1U)) ? 0b11 : 0b10;
+                Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+                if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+                SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+                abL0BufIter++;
+            }
+            if (nL1 == 0U) SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[1]);
+            FixpipeOut(mm2ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.bmm2ResUbSize +
+                                static_cast<uint64_t>(mSplitInfo.nBufferStartM) * nSize + nL1 * N_SPLIT_SIZE],
+                       cL0Tensor, mL1SizeAlign, 128U, nSize);
+            cL0BufIter++;
+        }
+        SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+        l0aDirty_ = true;
+        return;
+    }
+
+    fmatrixLeftH_ = 0U;
+    fmatrixRightH_ = 0U;
+    ReleaseOriL1Cache();
+    ReleaseCmpL1Cache();
+    DrainL0AForFallback();
     for (uint32_t nL1 = 0; nL1 < nL1Loops; nL1++) { // n切L1 -> D
         if (nL1 == (nL1Loops - 1)) {
             // 尾块

@@ -84,18 +84,35 @@ private:
     // m <> mte1 EventID
     static constexpr uint32_t L0AB_EVENT0 = EVENT_ID3;
     static constexpr uint32_t L0AB_EVENT1 = EVENT_ID4;
+    static constexpr uint32_t L0A_EVENT = EVENT_ID5;
+    static constexpr uint32_t L1_EVENT7 = EVENT_ID0;
 
-    static constexpr IsResetLoad3dConfig LOAD3DV2_CONFIG = {true, true}; // isSetFMatrix isSetPadding;
+    static constexpr IsResetLoad3dConfig LOAD3DV2_CONFIG = {true, true};
+    static constexpr IsResetLoad3dConfig LOAD3DV2_FAST = {false, false};
     static constexpr uint32_t mte21QPIds[4] = {L1_EVENT0, L1_EVENT1, L1_EVENT2, L1_EVENT3}; // mte12复用
-    static constexpr uint32_t mte21KVIds[3] = {L1_EVENT4, L1_EVENT5, L1_EVENT6};
+    static constexpr uint32_t mte21KVIds[4] = {L1_EVENT4, L1_EVENT5, L1_EVENT6, L1_EVENT7};
 
     ConstInfo constInfo{};
 
-    // L1分成3块buf, 用于记录
     uint32_t qpL1BufIter = 0;
     uint32_t kvL1BufIter = -1;
     uint32_t abL0BufIter = 0;
     uint32_t cL0BufIter = 0;
+
+    uint32_t fmatrixLeftH_ = 0U;
+    uint32_t fmatrixRightH_ = 0U;
+    bool l0aDirty_ = false;
+
+    uint32_t paOriCacheBIdx_ = 0xFFFFFFFFU;
+    uint32_t paOriCacheBlk0_ = 0xFFFFFFFFU;
+    uint64_t paOriCachePhys0_ = 0ULL;
+    uint32_t paOriCacheBlk1_ = 0xFFFFFFFFU;
+    uint64_t paOriCachePhys1_ = 0ULL;
+
+    // 2-slot ping-pong L1 ori_kv cache for mL1Loops==1 (swa_dspark M=64, S2<=128 -> ZERO MTE2 in MM2!)
+    bool swaL1InUse_[2] = {false, false};
+    uint32_t swaL1Loop_[2] = {0xFFFFFFFFU, 0xFFFFFFFFU};
+    uint32_t swaL1NSize_[2] = {0U, 0U};
 
     // mm1
     GlobalTensor<Q_T> queryGm;
@@ -149,6 +166,154 @@ private:
                                         uint32_t kSplitSize, uint32_t mSize, uint32_t kSize);
     __aicore__ inline void LoadDataMm1B(LocalTensor<KV_T> &bL0Tensor, LocalTensor<KV_T> &bL1Tensor, uint32_t idx,
                                         uint32_t kSplitSize, uint32_t kSize, uint32_t nSize);
+
+    __aicore__ inline void EnsureFmatrixLeft(uint32_t mAlign)
+    {
+        uint32_t h = mAlign >> 4;
+        if (unlikely(fmatrixLeftH_ != h)) {
+            constexpr uint8_t padList[4] = {0, 0, 0, 255};
+            SetFmatrix(static_cast<uint16_t>(h), static_cast<uint16_t>(16), padList, FmatrixMode::FMATRIX_LEFT);
+            fmatrixLeftH_ = h;
+        }
+    }
+
+    __aicore__ inline void EnsureFmatrixRight(uint32_t kAlign)
+    {
+        uint32_t h = kAlign >> 4;
+        if (unlikely(fmatrixRightH_ != h)) {
+            constexpr uint8_t padList[4] = {0, 0, 0, 255};
+            SetFmatrix(static_cast<uint16_t>(h), static_cast<uint16_t>(16), padList, FmatrixMode::FMATRIX_RIGHT);
+            fmatrixRightH_ = h;
+        }
+    }
+
+    __aicore__ inline uint64_t GetOriPhysBlock(uint32_t bIdx, uint32_t blkIdx)
+    {
+        if (likely(bIdx == paOriCacheBIdx_)) {
+            if (likely(blkIdx == paOriCacheBlk0_)) return paOriCachePhys0_;
+            if (likely(blkIdx == paOriCacheBlk1_)) return paOriCachePhys1_;
+        } else {
+            paOriCacheBIdx_ = bIdx;
+            paOriCacheBlk0_ = 0xFFFFFFFFU;
+            paOriCacheBlk1_ = 0xFFFFFFFFU;
+        }
+        uint64_t phys = static_cast<uint64_t>(
+            oriBlockTableGm.GetValue(static_cast<uint64_t>(bIdx) * constInfo.oriMaxBlockNumPerBatch + blkIdx));
+        paOriCacheBlk0_ = paOriCacheBlk1_;
+        paOriCachePhys0_ = paOriCachePhys1_;
+        paOriCacheBlk1_ = blkIdx;
+        paOriCachePhys1_ = phys;
+        return phys;
+    }
+
+    __aicore__ inline void CopyOriPAToL1Fast(LocalTensor<KV_T> &dstL1, uint32_t bIdx, uint32_t n2Idx,
+                                             uint64_t curS2Offset, uint32_t totalRows, uint32_t rowAlign,
+                                             uint32_t dStart, uint32_t dLen)
+    {
+        uint32_t bs = static_cast<uint32_t>(constInfo.paOriBlockSize);
+        uint32_t copyFinish = 0U;
+        uint64_t n2Base = static_cast<uint64_t>(n2Idx) * constInfo.headDim * bs + dStart;
+        while (copyFinish < totalRows) {
+            uint32_t blkIdx;
+            uint32_t rem;
+            if (likely(bs == 128U)) {
+                blkIdx = static_cast<uint32_t>(curS2Offset >> 7);
+                rem = static_cast<uint32_t>(curS2Offset & 127ULL);
+            } else if (bs == 64U) {
+                blkIdx = static_cast<uint32_t>(curS2Offset >> 6);
+                rem = static_cast<uint32_t>(curS2Offset & 63ULL);
+            } else {
+                blkIdx = static_cast<uint32_t>(curS2Offset / bs);
+                rem = static_cast<uint32_t>(curS2Offset % bs);
+            }
+            uint32_t copyRows = bs - rem;
+            if (copyFinish + copyRows > totalRows) copyRows = totalRows - copyFinish;
+            uint64_t physBlk = GetOriPhysBlock(bIdx, blkIdx);
+            uint64_t gmOff = physBlk * constInfo.oriKvStride0 + n2Base + static_cast<uint64_t>(rem) * constInfo.headDim;
+            LocalTensor<KV_T> kDst = dstL1[copyFinish * 16U];
+            GlobalTensor<KV_T> kSrc = oriKvGm[gmOff];
+            DataCopyGmNDToL1<KV_T>(kDst, kSrc, copyRows, rowAlign, dLen, constInfo.headDim);
+            copyFinish += copyRows;
+            curS2Offset += copyRows;
+        }
+    }
+
+    __aicore__ inline void LoadA3DFast(LocalTensor<KV_T> &aL0, LocalTensor<KV_T> &aL1Src,
+                                       uint32_t mAlign, uint32_t kAlign)
+    {
+        LoadData3DParamsV2<KV_T> pA;
+        pA.l1H = mAlign >> 4;
+        pA.l1W = 16;
+        pA.padList[0] = 0; pA.padList[1] = 0; pA.padList[2] = 0; pA.padList[3] = 255;
+        pA.mExtension = mAlign;
+        pA.kExtension = kAlign;
+        pA.mStartPt = 0;
+        pA.kStartPt = 0;
+        pA.strideW = 1; pA.strideH = 1;
+        pA.filterW = 1; pA.filterSizeW = false;
+        pA.filterH = 1; pA.filterSizeH = false;
+        pA.dilationFilterW = 1; pA.dilationFilterH = 1;
+        pA.enTranspose = 0;
+        pA.fMatrixCtrl = 0;
+        pA.channelSize = kAlign;
+        LoadData<KV_T, LOAD3DV2_FAST>(aL0, aL1Src, pA);
+    }
+
+    __aicore__ inline void LoadBTransFast(LocalTensor<KV_T> &bL0, LocalTensor<KV_T> &bL1Src,
+                                          uint32_t kAlign, uint32_t nAlign)
+    {
+        if (unlikely(kAlign == 16U)) {
+            LoadData2DParams p2;
+            p2.startIndex = 0;
+            p2.repeatTimes = static_cast<uint8_t>(nAlign >> 4);
+            p2.srcStride = 1;
+            p2.dstGap = 0;
+            p2.ifTranspose = true;
+            LoadData(bL0, bL1Src, p2);
+            return;
+        }
+        EnsureFmatrixRight(kAlign);
+        LoadData3DParamsV2<KV_T> pB;
+        pB.l1H = kAlign >> 4;
+        pB.l1W = 16;
+        pB.padList[0] = 0; pB.padList[1] = 0; pB.padList[2] = 0; pB.padList[3] = 255;
+        pB.mExtension = kAlign;
+        pB.kExtension = nAlign;
+        pB.mStartPt = 0;
+        pB.kStartPt = 0;
+        pB.strideW = 1; pB.strideH = 1;
+        pB.filterW = 1; pB.filterSizeW = false;
+        pB.filterH = 1; pB.filterSizeH = false;
+        pB.dilationFilterW = 1; pB.dilationFilterH = 1;
+        pB.enTranspose = 1;
+        pB.fMatrixCtrl = 1;
+        pB.channelSize = nAlign;
+        LoadData<KV_T, LOAD3DV2_FAST>(bL0, bL1Src, pB);
+    }
+
+    __aicore__ inline void ReleaseSwaL1Cache(uint32_t slot)
+    {
+        if (swaL1InUse_[slot]) {
+            SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[slot * 2U]);
+            SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[slot * 2U + 1U]);
+            swaL1InUse_[slot] = false;
+        }
+    }
+
+    __aicore__ inline void ReleaseAllSwaL1Cache()
+    {
+        ReleaseSwaL1Cache(0U);
+        ReleaseSwaL1Cache(1U);
+    }
+
+    __aicore__ inline void DrainL0AForFallback()
+    {
+        if (unlikely(l0aDirty_)) {
+            WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
+            SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+            l0aDirty_ = false;
+        }
+    }
 };
 
 template <typename SMLAT>
@@ -201,7 +366,7 @@ __aicore__ inline void SWACubeBlock<SMLAT>::InitBuffers(TPipe *pipe)
 {
     pipe->InitBuffer(bufQPL1, L1_BLOCK_SIZE * 4);
     l1QPTensor = bufQPL1.Get<Q_T>();
-    pipe->InitBuffer(bufKVL1, L1_BLOCK_SIZE * 3);
+    pipe->InitBuffer(bufKVL1, L1_BLOCK_SIZE * 4); // 256KB (512KB total L1)
     l1KVTensor = bufKVL1.Get<KV_T>();
     // L0A
     pipe->InitBuffer(tmpBufL0A, L0A_PP_SIZE * 2); // 64K
@@ -224,13 +389,17 @@ __aicore__ inline void SWACubeBlock<SMLAT>::AllocEventID()
     SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT4);
     SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT5);
     SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT6);
+    SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT7);
     SetFlag<HardEvent::M_MTE1>(L0AB_EVENT0);
     SetFlag<HardEvent::M_MTE1>(L0AB_EVENT1);
+    SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+    SetLoadDataPaddingValue<KV_T>(static_cast<KV_T>(0));
 }
 
 template <typename SMLAT>
 __aicore__ inline void SWACubeBlock<SMLAT>::FreeEventID()
 {
+    ReleaseAllSwaL1Cache();
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT0);
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT1);
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT2);
@@ -238,8 +407,10 @@ __aicore__ inline void SWACubeBlock<SMLAT>::FreeEventID()
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT4);
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT5);
     WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT6);
+    WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT7);
     WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT0);
     WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT1);
+    WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
 }
 
 template <typename SMLAT>
@@ -298,7 +469,8 @@ __aicore__ inline void SWACubeBlock<SMLAT>::LoadDataMm1A(LocalTensor<KV_T> &aL0T
     loadData3DParams.enTranspose = 0;
     loadData3DParams.fMatrixCtrl = 0;
     loadData3DParams.channelSize = kSize; // Cin=K
-    LoadData<KV_T, LOAD3DV2_CONFIG>(aL0Tensor, srcTensor, loadData3DParams);
+    EnsureFmatrixLeft(mSize);
+    LoadData<KV_T, LOAD3DV2_FAST>(aL0Tensor, srcTensor, loadData3DParams);
 }
 
 template <typename SMLAT>
@@ -351,7 +523,107 @@ __aicore__ inline void SWACubeBlock<SMLAT>::ComputeMm1(const RunInfo &info, cons
     uint32_t ka = 0, kb = 0;
     uint32_t copyRowCnt = 0;
     uint32_t copyRowCntTmp = 0;
-    // L1 切n切k
+
+    if (info.isOriOnly && !info.isOriCmpMix && mL1Loops == 1U && constInfo.headDim == 512U &&
+        nSize > 0U && nSize <= 128U) {
+        uint32_t mL1Size = mSize;
+        uint32_t mL1SizeAlign = SMLAAlign(mL1Size, 16U);
+        uint32_t nL1Size = nSize;
+        uint32_t nL1SizeAlign = SMLAAlign(nL1Size, 16U);
+        uint32_t slot = info.loop & 1U;
+        ReleaseSwaL1Cache(slot);
+
+        LocalTensor<Q_T> qL1 = l1QPTensor[0]; // [0..128KB)
+        LocalTensor<KV_T> kvCacheSlot = l1KVTensor[(slot * 2U) * L1_BLOCK_OFFSET]; // 128KB slot in bufKVL1
+
+        WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+        WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[1]);
+        CopyInMm1AToL1(qL1, info, mSplitInfo.nBufferStartM, mL1Size, 512U, 0U);
+        SetFlag<HardEvent::MTE2_MTE1>(mte21QPIds[0]);
+
+        WaitFlag<HardEvent::MTE1_MTE2>(mte21KVIds[slot * 2U]);
+        WaitFlag<HardEvent::MTE1_MTE2>(mte21KVIds[slot * 2U + 1U]);
+        if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
+            if (constInfo.hasOriSparseIndices) {
+                uint64_t mergeBase = static_cast<uint64_t>(info.cmpLoop % MERGE_CACHE_GM_BUF_NUM) *
+                                     N_WORKSPACE_SIZE * 512ULL;
+                GlobalTensor<KV_T> srcGm = kvMergeGm_[mergeBase];
+                DataCopyGmNDToL1<KV_T>(kvCacheSlot, srcGm, nL1Size, nL1SizeAlign, 512U, 512U);
+            } else {
+                uint64_t curS2Offset = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize + info.s2StartPoint;
+                CopyOriPAToL1Fast(kvCacheSlot, info.bIdx, info.n2Idx, curS2Offset, nL1Size, nL1SizeAlign, 0U, 512U);
+            }
+        } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::BSND) {
+            Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(nL1Size), 512U, 0,
+                                  static_cast<uint16_t>(constInfo.headDim), static_cast<uint16_t>(nL1SizeAlign), 1, 0};
+            uint32_t seqStride = constInfo.kvHeadNum * constInfo.headDim;
+            uint64_t batchStride = (constInfo.oriKvStride0 == 0) ?
+                static_cast<uint64_t>(constInfo.kvSeqSize) * seqStride : constInfo.oriKvStride0;
+            uint64_t offset = (uint64_t)info.bIdx * batchStride + (uint64_t)info.s2StartPoint * seqStride +
+                              (uint64_t)info.n2Idx * constInfo.headDim;
+            DataCopy(kvCacheSlot, oriKvGm[offset], nd2nzPara);
+        } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::TND) {
+            uint64_t curS2Offset = static_cast<uint64_t>(info.s2Idx) * static_cast<uint64_t>(constInfo.s2BaseSize) + info.s2StartPoint;
+            Nd2NzParams nd2nzPara{1, static_cast<uint16_t>(nL1Size), 512U, 0,
+                                  static_cast<uint16_t>(constInfo.headDim), static_cast<uint16_t>(nL1SizeAlign), 1, 0};
+            DataCopy(kvCacheSlot, oriKvGm[info.tensorBOffset + curS2Offset * constInfo.headDim], nd2nzPara);
+        }
+        SetFlag<HardEvent::MTE2_MTE1>(mte21KVIds[slot * 2U]);
+
+        EnsureFmatrixLeft(mL1SizeAlign);
+        WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[0]);
+        WaitFlag<HardEvent::MTE2_MTE1>(mte21KVIds[slot * 2U]);
+        WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
+
+        LocalTensor cL0Tensor = cL0TensorPingPong[(cL0BufIter & 1U) * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+        for (uint32_t k = 0U; k < 4U; ++k) {
+            WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+            LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[(abL0BufIter & 1U) * (L0A_PP_SIZE / sizeof(KV_T))];
+            LocalTensor<KV_T> aL1Src = qL1[k * mL1SizeAlign * 128U];
+            LoadA3DFast(aL0Tensor, aL1Src, mL1SizeAlign, 128U);
+            LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+            LoadDataMm1B(bL0Tensor, kvCacheSlot, k, 128U, 128U, nL1SizeAlign);
+            SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+            WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+            MmadParams mmadParams;
+            mmadParams.m = mL1SizeAlign;
+            mmadParams.n = nL1SizeAlign;
+            mmadParams.k = 128U;
+            mmadParams.cmatrixInitVal = (k == 0U);
+            mmadParams.cmatrixSource = false;
+            mmadParams.unitFlag = (k == 3U) ? 0b11 : 0b10;
+            Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+            if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+            SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+            abL0BufIter++;
+        }
+        SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+        l0aDirty_ = true;
+        SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+        SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[1]);
+
+        FixpipeParamsV220 fixParams;
+        fixParams.nSize = nL1SizeAlign;
+        fixParams.mSize = mL1SizeAlign;
+        fixParams.srcStride = mL1SizeAlign;
+        fixParams.dstStride = info.actualSingleProcessSInnerSizeAlign;
+        fixParams.unitFlag = 0b11;
+        fixParams.ndNum = 1;
+        Fixpipe(mm1ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.mmResUbSize +
+                         static_cast<uint64_t>(mSplitInfo.nBufferStartM) * info.actualSingleProcessSInnerSizeAlign],
+                cL0Tensor, fixParams);
+        cL0BufIter++;
+
+        swaL1InUse_[slot] = true;
+        swaL1Loop_[slot] = info.loop;
+        swaL1NSize_[slot] = nSize;
+        return;
+    }
+
+    ReleaseAllSwaL1Cache();
+    DrainL0AForFallback();
+    // L1 切n切k (Stock nL1-outer, kL1-middle, mL1-inner with 4-slot bufKVL1, CopyOriPAToL1Fast, LOAD3DV2_FAST)
     for (uint32_t nL1 = 0; nL1 < nL1Loops; nL1++) { // L1切n, 512/128=4
         if (nL1 == (nL1Loops - 1)) {
             // 尾块重新计算size
@@ -361,7 +633,7 @@ __aicore__ inline void SWACubeBlock<SMLAT>::ComputeMm1(const RunInfo &info, cons
 
         for (uint32_t kL1 = 0; kL1 < kL1Loops; kL1++) {
             kvL1BufIter++;
-            uint32_t kb = kvL1BufIter % 3;
+            uint32_t kb = kvL1BufIter & 3U;
             WaitFlag<HardEvent::MTE1_MTE2>(mte21KVIds[kb]);
             // 从k当中取当前的块
             bL1Tensor = l1KVTensor[kb * L1_BLOCK_OFFSET];
@@ -378,43 +650,16 @@ __aicore__ inline void SWACubeBlock<SMLAT>::ComputeMm1(const RunInfo &info, cons
                     if (constInfo.hasOriSparseIndices) {
                         uint64_t mergeBase = static_cast<uint64_t>(info.cmpLoop % MERGE_CACHE_GM_BUF_NUM) *
                                              N_WORKSPACE_SIZE * constInfo.headDim;
-                        uint32_t blockElementCnt = 32U / sizeof(KV_T);
-                        for (uint32_t row = 0; row < nL1Size; ++row) {
-                            uint64_t mergeOffset = mergeBase +
-                                                   static_cast<uint64_t>(nL1 * N_SPLIT_SIZE + row) * constInfo.headDim +
-                                                   kL1 * D_SPLIT_SIZE;
-                            GlobalTensor<KV_T> mergeSrcGm = kvMergeGm_[mergeOffset];
-                            kTensor = bL1Tensor[row * blockElementCnt];
-                            DataCopyGmNDToL1<KV_T>(kTensor, mergeSrcGm, 1, nL1SizeAlign, D_SPLIT_SIZE,
-                                                   constInfo.headDim);
-                        }
+                        uint64_t mergeOffset = mergeBase +
+                                               static_cast<uint64_t>(nL1 * N_SPLIT_SIZE) * constInfo.headDim +
+                                               kL1 * D_SPLIT_SIZE;
+                        GlobalTensor<KV_T> mergeSrcGm = kvMergeGm_[mergeOffset];
+                        DataCopyGmNDToL1<KV_T>(bL1Tensor, mergeSrcGm, nL1Size, nL1SizeAlign, D_SPLIT_SIZE,
+                                               constInfo.headDim);
                     } else
-                        while (copyFinishRowCnt < nL1Size) {
-                            // 由于ori_left的存在， 即使第一块搬运也可能并非是pa_block的零点位
-                            copyRowCnt = constInfo.paOriBlockSize - curS2Offset % constInfo.paOriBlockSize;
-                            if (copyFinishRowCnt + copyRowCnt > nL1Size) {
-                                copyRowCnt = nL1Size - copyFinishRowCnt;
-                            }
-                            Position startPos;
-                            startPos.bIdx = info.bIdx;
-                            startPos.n2Idx = info.n2Idx;
-                            startPos.s2Idx = curS2Offset;
-                            // 256、32等待7buf命名更改
-                            startPos.dIdx = kL1 * 256; // mm1 右矩阵 bn2s2d, d为k轴不切; mm2 右矩阵, s2为k轴, d轴切分
-                            PAShape shape;
-                            shape.blockSize = constInfo.paOriBlockSize;
-                            shape.headNum = constInfo.kvHeadNum;
-                            shape.headDim = constInfo.headDim;
-                            shape.kvStride = constInfo.oriKvStride0;
-                            shape.actHeadDim = 256;
-                            shape.maxblockNumPerBatch = constInfo.oriMaxBlockNumPerBatch;
-                            shape.copyRowNum = copyRowCnt;
-                            shape.copyRowNumAlign = nL1SizeAlign;
-                            kTensor = bL1Tensor[copyFinishRowCnt * 16];
-                            DataCopyPA<KV_T>(kTensor, oriKvGm, oriBlockTableGm, shape, startPos);
-                            // 更新循环变量
-                            copyFinishRowCnt += copyRowCnt;
-                            curS2Offset += copyRowCnt;
+                        {
+                            CopyOriPAToL1Fast(bL1Tensor, info.bIdx, info.n2Idx, curS2Offset, nL1Size, nL1SizeAlign,
+                                              kL1 * 256U, 256U);
                         }
                 } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::BSND) {
                     Nd2NzParams nd2nzPara;
@@ -791,9 +1036,74 @@ __aicore__ inline void SWACubeBlock<SMLAT>::ComputeMm2(const RunInfo &info, cons
     uint32_t kL0SizeAlign = kL0Size;
     LocalTensor<KV_T> bL1Tensor;
     LocalTensor<KV_T> subvTensor;
-    // ka表示左矩阵4buf选择哪一块buf, kb表示右矩阵3buf选择哪一块buf
+    // ka表示左矩阵4buf选择哪一块buf, kb表示右矩阵4buf选择哪一块buf
     uint32_t ka = 0, kb = 0;
     uint32_t mBaseIdx = qpL1BufIter;
+
+    uint32_t swaSlot = info.loop & 1U;
+    if (swaL1InUse_[swaSlot] && info.isOriOnly && !info.isOriCmpMix && mL1Loops == 1U &&
+        constInfo.headDim == 512U && info.loop == swaL1Loop_[swaSlot] && kSize == swaL1NSize_[swaSlot]) {
+        uint32_t mL1Size = mSize;
+        uint32_t mL1SizeAlign = SMLAAlign(mL1Size, 16U);
+        uint32_t kL0SzAlign = SMLAAlign(kSize, 16U);
+        LocalTensor<KV_T> pL1 = l1QPTensor[0];
+        LocalTensor<KV_T> kvCacheSlot = l1KVTensor[(swaSlot * 2U) * L1_BLOCK_OFFSET];
+
+        WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+        CopyInMm2AToL1(pL1, info, mSplitInfo.nBufferStartM, mL1Size, kSize, 0U);
+        SetFlag<HardEvent::MTE2_MTE1>(mte21QPIds[0]);
+        EnsureFmatrixLeft(mL1SizeAlign);
+
+        WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[0]);
+        WaitFlag<HardEvent::M_MTE1>(L0A_EVENT);
+        LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[0];
+        for (uint32_t nL1 = 0U; nL1 < 4U; ++nL1) {
+            LocalTensor cL0Tensor = cL0TensorPingPong[(cL0BufIter & 1U) * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+            WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+            LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter & 1U) * (L0B_PP_SIZE / sizeof(KV_T))];
+            LocalTensor<KV_T> bL1Src = kvCacheSlot[nL1 * kL0SzAlign * 128U];
+            LoadBTransFast(bL0Tensor, bL1Src, kL0SzAlign, 128U);
+            if (nL1 == 0U) {
+                LoadA3DFast(aL0Tensor, pL1, mL1SizeAlign, kL0SzAlign);
+                SetFlag<HardEvent::MTE1_MTE2>(mte21QPIds[0]);
+            }
+            SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+            WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter & 1U));
+
+            MmadParams mmadParams;
+            mmadParams.m = mL1SizeAlign;
+            mmadParams.n = 128U;
+            mmadParams.k = kSize;
+            mmadParams.cmatrixInitVal = true;
+            mmadParams.cmatrixSource = false;
+            mmadParams.unitFlag = 0b11;
+            Mmad(cL0Tensor, aL0Tensor, bL0Tensor, mmadParams);
+            if ((mmadParams.m / 16U) * (mmadParams.n / 16U) < 10U) PipeBarrier<PIPE_M>();
+            SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter & 1U));
+            abL0BufIter++;
+
+            FixpipeParamsV220 fixParams;
+            fixParams.nSize = 128U;
+            fixParams.mSize = mL1SizeAlign;
+            fixParams.srcStride = mL1SizeAlign;
+            fixParams.dstStride = nSize;
+            fixParams.ndNum = 1;
+            fixParams.unitFlag = 0b11;
+            Fixpipe(mm2ResGm[(info.loop % (constInfo.preLoadNum)) * constInfo.bmm2ResUbSize +
+                             static_cast<uint64_t>(mSplitInfo.nBufferStartM) * nSize + nL1 * N_SPLIT_SIZE],
+                    cL0Tensor, fixParams);
+            cL0BufIter++;
+        }
+        SetFlag<HardEvent::M_MTE1>(L0A_EVENT);
+        l0aDirty_ = true;
+        SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[swaSlot * 2U]);
+        SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[swaSlot * 2U + 1U]);
+        swaL1InUse_[swaSlot] = false;
+        return;
+    }
+
+    ReleaseAllSwaL1Cache();
+    DrainL0AForFallback();
     for (uint32_t nL1 = 0; nL1 < nL1Loops; nL1++) { // n切L1
         if (nL1 == (nL1Loops - 1)) {
             // 尾块
@@ -811,7 +1121,7 @@ __aicore__ inline void SWACubeBlock<SMLAT>::ComputeMm2(const RunInfo &info, cons
                 kL1SizeAlign = SMLAAlign(kL1Size, 16U);
             }
             kvL1BufIter++;
-            uint32_t kb = kvL1BufIter % 3;
+            uint32_t kb = kvL1BufIter & 3U;
             WaitFlag<HardEvent::MTE1_MTE2>(mte21KVIds[kb]);
             bL1Tensor = l1KVTensor[kb * L1_BLOCK_OFFSET];
             uint32_t kOffset = k1 * kL0Loops;
@@ -834,45 +1144,18 @@ __aicore__ inline void SWACubeBlock<SMLAT>::ComputeMm2(const RunInfo &info, cons
                         if (constInfo.hasOriSparseIndices) {
                             uint64_t mergeBase = static_cast<uint64_t>(info.cmpLoop % MERGE_CACHE_GM_BUF_NUM) *
                                                  N_WORKSPACE_SIZE * constInfo.headDim;
-                            uint32_t blockElementCnt = 32U / sizeof(KV_T);
+                            uint64_t mergeOffset =
+                                mergeBase + static_cast<uint64_t>(kL1 * K_L0_SPLIT_SIZE) * constInfo.headDim +
+                                nL1 * N_SPLIT_SIZE;
                             subvTensor = bL1Tensor[(kL1 - kOffset) * K_L0_SPLIT_SIZE * N_SPLIT_SIZE];
-                            for (uint32_t row = 0; row < kL0Size; ++row) {
-                                uint64_t mergeOffset =
-                                    mergeBase + static_cast<uint64_t>(kL1 * K_L0_SPLIT_SIZE + row) * constInfo.headDim +
-                                    nL1 * N_SPLIT_SIZE;
-                                GlobalTensor<KV_T> mergeSrcGm = kvMergeGm_[mergeOffset];
-                                LocalTensor<KV_T> dstTensor = subvTensor[row * blockElementCnt];
-                                DataCopyGmNDToL1<KV_T>(dstTensor, mergeSrcGm, 1, kL0SizeAlign, nL1Size,
-                                                       constInfo.headDim);
-                            }
+                            GlobalTensor<KV_T> mergeSrcGm = kvMergeGm_[mergeOffset];
+                            DataCopyGmNDToL1<KV_T>(subvTensor, mergeSrcGm, kL0Size, kL0SizeAlign, nL1Size,
+                                                   constInfo.headDim);
                         } else
-                            while (copyFinishRowCnt < kL0Size) {
-                                copyRowCnt = constInfo.paOriBlockSize - curS2Offset % constInfo.paOriBlockSize;
-                                if (copyFinishRowCnt + copyRowCnt > kL0Size) {
-                                    copyRowCnt = kL0Size - copyFinishRowCnt;
-                                }
-                                Position startPos;
-                                startPos.bIdx = info.bIdx;
-                                startPos.n2Idx = info.n2Idx;
-                                startPos.s2Idx = curS2Offset;
-                                startPos.dIdx =
-                                    nL1 * N_SPLIT_SIZE; // mm1 右矩阵 bn2s2d, d为k轴不切; mm2 右矩阵, s2为k轴, d轴切分
-                                PAShape shape;
-                                shape.blockSize = constInfo.paOriBlockSize;
-                                shape.headNum = constInfo.kvHeadNum;
-                                shape.headDim = constInfo.headDim;
-                                shape.kvStride = constInfo.oriKvStride0;
-                                shape.actHeadDim = nL1Size;
-                                shape.maxblockNumPerBatch = constInfo.oriMaxBlockNumPerBatch;
-                                shape.copyRowNum = copyRowCnt;
-                                shape.copyRowNumAlign = kL0SizeAlign;
-                                subvTensor =
-                                    bL1Tensor[(kL1 - kOffset) * K_L0_SPLIT_SIZE * N_SPLIT_SIZE + copyFinishRowCnt * 16];
-                                DataCopyPA<KV_T>(subvTensor, oriKvGm, oriBlockTableGm, shape, startPos);
-
-                                // 更新循环变量
-                                copyFinishRowCnt += copyRowCnt;
-                                curS2Offset += copyRowCnt;
+                            {
+                                subvTensor = bL1Tensor[(kL1 - kOffset) * K_L0_SPLIT_SIZE * N_SPLIT_SIZE];
+                                CopyOriPAToL1Fast(subvTensor, info.bIdx, info.n2Idx, curS2Offset, kL0Size, kL0SizeAlign,
+                                                  nL1 * N_SPLIT_SIZE, nL1Size);
                             }
                     } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::BSND) {
                         subvTensor = bL1Tensor[(kL1 - kOffset) * K_L0_SPLIT_SIZE * N_SPLIT_SIZE];
@@ -1183,60 +1466,14 @@ __aicore__ inline void SWACubeBlock<SMLAT>::ComputeMm2(const RunInfo &info, cons
                     }
                     WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter % 2));
                     LocalTensor<KV_T> bL0Tensor = bL0TensorPingPong[(abL0BufIter % 2) * (L0B_PP_SIZE / sizeof(KV_T))];
-                    LoadData3DParamsV2<KV_T> loadData3DParamsForB;
-                    loadData3DParamsForB.l1H = kL0SizeAlign / 16; // 源操作数height
-                    loadData3DParamsForB.l1W = 16;                // 源操作数weight=16，目的height=l1H*L1W
-                    loadData3DParamsForB.padList[0] = 0;
-                    loadData3DParamsForB.padList[1] = 0;
-                    loadData3DParamsForB.padList[2] = 0;
-                    loadData3DParamsForB.padList[3] = 255; // 尾部数据不影响滑窗的结果
-
-                    loadData3DParamsForB.mExtension = kL0SizeAlign; // 在目的操作数height维度的传输长度
-                    loadData3DParamsForB.kExtension = nL1SizeAlign; // 在目的操作数width维度的传输长度
-                    loadData3DParamsForB.mStartPt = 0;              // 卷积核在目的操作数width维度的起点
-                    loadData3DParamsForB.kStartPt = 0;              // 卷积核在目的操作数height维度的起点
-                    loadData3DParamsForB.strideW = 1;
-                    loadData3DParamsForB.strideH = 1;
-                    loadData3DParamsForB.filterW = 1;
-                    loadData3DParamsForB.filterSizeW = false; // 是否在filterW的基础上将卷积核width增加256个元素
-                    loadData3DParamsForB.filterH = 1;
-                    loadData3DParamsForB.filterSizeH = false; // 是否在filterH的基础上将卷积核height增加256个元素
-                    loadData3DParamsForB.dilationFilterW = 1; // 卷积核width膨胀系数
-                    loadData3DParamsForB.dilationFilterH = 1; // 卷积核height膨胀系数
-                    loadData3DParamsForB.enTranspose = 1;     // 是否启用转置功能
-                    loadData3DParamsForB.fMatrixCtrl =
-                        0; // 使用FMATRIX_LEFT还是使用FMATRIX_RIGHT，=0使用FMATRIX_LEFT，=1使用FMATRIX_RIGHT 1
-                    loadData3DParamsForB.channelSize =
-                        nL1SizeAlign; // 源操作数的通道数。膨胀系数为1时，目的weight为filterW*filterH*channelSize
-                    LoadData<KV_T, LOAD3DV2_CONFIG>(bL0Tensor, bL1Tensor[kL0 * baseK * baseN], loadData3DParamsForB);
-
+                    if (mL1 == 0 || kL0Loops != 2) {
+                        LocalTensor<KV_T> bL1Src = bL1Tensor[kL0 * baseK * baseN];
+                        LoadBTransFast(bL0Tensor, bL1Src, kL0SizeAlign, nL1SizeAlign);
+                    }
                     LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[(abL0BufIter % 2) * (L0A_PP_SIZE / sizeof(KV_T))];
-                    LoadData3DParamsV2<KV_T> loadData3DParamsForA;
-                    loadData3DParamsForA.l1H = mL1SizeAlign / 16; // 源操作数height
-                    loadData3DParamsForA.l1W = 16;                // 源操作数weight
-                    loadData3DParamsForA.padList[0] = 0;
-                    loadData3DParamsForA.padList[1] = 0;
-                    loadData3DParamsForA.padList[2] = 0;
-                    loadData3DParamsForA.padList[3] = 255; // 尾部数据不影响滑窗的结果
-
-                    loadData3DParamsForA.mExtension = mL1SizeAlign; // 在目的操作数height维度的传输长度
-                    loadData3DParamsForA.kExtension = kL0SizeAlign; // 在目的操作数width维度的传输长度
-                    loadData3DParamsForA.mStartPt = 0;              // 卷积核在目的操作数width维度的起点
-                    loadData3DParamsForA.kStartPt = 0;              // 卷积核在目的操作数height维度的起点
-                    loadData3DParamsForA.strideW = 1;         // 卷积核在源操作数width维度滑动的步长
-                    loadData3DParamsForA.strideH = 1;         // 卷积核在源操作数height维度滑动的步长
-                    loadData3DParamsForA.filterW = 1;         // 卷积核width
-                    loadData3DParamsForA.filterSizeW = false; // 是否在filterW的基础上将卷积核width增加256个元素
-                    loadData3DParamsForA.filterH = 1;         // 卷积核height
-                    loadData3DParamsForA.filterSizeH = false; // 是否在filterH的基础上将卷积核height增加256个元素
-                    loadData3DParamsForA.dilationFilterW = 1; // 卷积核width膨胀系数
-                    loadData3DParamsForA.dilationFilterH = 1; // 卷积核height膨胀系数
-                    loadData3DParamsForA.enTranspose = 0; // 是否启用转置功能，对整个目标矩阵进行转置
-                    loadData3DParamsForA.fMatrixCtrl = 0;
-                    loadData3DParamsForA.channelSize =
-                        kL0SizeAlign; // 源操作数的通道数。膨胀系数为1时，目的weight为filterW*filterH*channelSize
-                    LoadData<KV_T, LOAD3DV2_CONFIG>(aL0Tensor, aL1Tensor[kL0 * baseK * mL1SizeAlign],
-                                                    loadData3DParamsForA);
+                    EnsureFmatrixLeft(mL1SizeAlign);
+                    LocalTensor<KV_T> aL1Src = aL1Tensor[kL0 * baseK * mL1SizeAlign];
+                    LoadA3DFast(aL0Tensor, aL1Src, mL1SizeAlign, kL0SizeAlign);
                     SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter % 2));
                     WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter % 2));
 

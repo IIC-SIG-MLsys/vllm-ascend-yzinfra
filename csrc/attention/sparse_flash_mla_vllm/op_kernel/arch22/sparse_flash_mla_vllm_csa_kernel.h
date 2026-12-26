@@ -63,6 +63,7 @@ struct TempLoopInfo {
 
     // sparsemode = 3
     int32_t cmpMaskRight = 0;
+    int32_t cmpS2IdLimit = 0;
 
     uint64_t actualSeqQPrefixSum = 0;
     uint64_t actualSeqKVPrefixSum = 0;
@@ -105,7 +106,7 @@ private:
 
     static constexpr uint32_t PRELOAD_NUM = 2;
     static constexpr uint32_t N_BUFFER_M_BASIC_SIZE = 256;
-    static constexpr uint32_t SMLA_PRELOAD_TASK_CACHE_SIZE = 3;
+    static constexpr uint32_t SMLA_PRELOAD_TASK_CACHE_SIZE = HEAD_RATIO_ONE ? 3 : 8;
     static constexpr uint32_t MERGE_CACHE_GM_BUF_NUM = 3;
 
     static constexpr uint32_t SYNC_V0_C1_FLAG = 6;
@@ -420,15 +421,18 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::GetSparseActualSeqLen()
     if (static_cast<int32_t>(tempLoopInfo.s1EndIdx) < -(tempLoopInfo.actOriS2Size - tempLoopInfo.actS1Size)) {
         tempLoopInfo.actOriS2Size = 0;
         tempLoopInfo.actCmpS2Size = 0;
+        tempLoopInfo.cmpS2IdLimit = 0;
         return;
     }
 
-    // 对于cmp部分还有top k, tempLoopInfo.actS2Size只针对cmp。
-    // 因果可见长度是 q_idx+1，连续 indices（0..q_idx,-1）时有效条数等于该长度；
-    // 出现 sparse gap（如 0..70,88,89,90,-1）时有效条数更少，gather 与计算都按真实有效条数走。
-    int32_t thresHold = (tempLoopInfo.cmpMaskRight + tempLoopInfo.s1EndIdx + 1) / constInfo.cmpRatio;
+    int32_t cmpNum = tempLoopInfo.cmpMaskRight + static_cast<int32_t>(tempLoopInfo.s1EndIdx) + 1;
+    int32_t thresHold = (cmpNum >= 0 && constInfo.cmpRatio == 16U) ?
+                            (cmpNum >> 4) :
+                            (cmpNum / static_cast<int32_t>(constInfo.cmpRatio));
+    tempLoopInfo.cmpS2IdLimit = thresHold;
     int32_t bound = Min(tempLoopInfo.actCmpS2Size,
-                        Min(constInfo.sparseBlockCount * constInfo.sparseBlockSize, Max(thresHold, 0)));
+                        Min(static_cast<int32_t>(constInfo.sparseBlockCount * constInfo.sparseBlockSize),
+                            Max(thresHold, 0)));
     tempLoopInfo.actCmpS2Size = Min(bound, CountValidCmpSparseLen(bound));
 }
 
@@ -448,8 +452,14 @@ __aicore__ inline int32_t SparseFlashMlaVllmCsa<SMLAT>::CountValidCmpSparseLen(i
                    constInfo.kvHeadNum * constInfo.sparseBlockCount +
                static_cast<int64_t>(tempLoopInfo.n2Idx) * constInfo.sparseBlockCount;
     }
-    int32_t lo = 0;
-    int32_t hi = maxLen;
+    if (likely(topKGm.GetValue(base + maxLen - 1) >= 0)) {
+        return maxLen;
+    }
+    if (topKGm.GetValue(base) < 0) {
+        return 0;
+    }
+    int32_t lo = 1;
+    int32_t hi = maxLen - 1;
     while (lo < hi) {
         int32_t mid = (lo + hi) >> 1;
         if (topKGm.GetValue(base + mid) < 0) {
@@ -469,9 +479,7 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::UpdateInnerLoopCond()
         return;
     }
     tempLoopInfo.curActSeqLenIsZero = false;
-    tempLoopInfo.mBasicSizeTail = (tempLoopInfo.actS1Size * constInfo.gSize) % constInfo.mBaseSize;
-    tempLoopInfo.mBasicSizeTail =
-        (tempLoopInfo.mBasicSizeTail == 0) ? constInfo.mBaseSize : tempLoopInfo.mBasicSizeTail;
+    tempLoopInfo.mBasicSizeTail = constInfo.mBaseSize;
 }
 
 template <typename SMLAT>
@@ -558,14 +566,22 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::Init(
         (__gm__ Q_T *)(workspace + offset + aiCoreIdx * dbWorkspaceRatio * constInfo.mmResUbSize * sizeof(KV_T)));
     offset += GetBlockNum() * dbWorkspaceRatio * constInfo.mmResUbSize * sizeof(KV_T);
 
-    mm2ResGm.SetGlobalBuffer(
-        (__gm__ MM2_OUT_T *)(workspace + offset +
-                             aiCoreIdx * dbWorkspaceRatio * constInfo.bmm2ResUbSize * sizeof(MM2_OUT_T)));
-    offset += GetBlockNum() * dbWorkspaceRatio * constInfo.bmm2ResUbSize * sizeof(MM2_OUT_T);
+    if constexpr (!HEAD_RATIO_ONE) {
+        uint64_t mm2CoreBytes = 4ULL * constInfo.bmm2ResUbSize * sizeof(MM2_OUT_T);
+        mm2ResGm.SetGlobalBuffer((__gm__ MM2_OUT_T *)(workspace + offset + aiCoreIdx * mm2CoreBytes));
+        vec2ResGm.SetGlobalBuffer((__gm__ T *)(workspace + offset + aiCoreIdx * mm2CoreBytes +
+                                               2ULL * constInfo.bmm2ResUbSize * sizeof(MM2_OUT_T)));
+        offset += GetBlockNum() * mm2CoreBytes;
+    } else {
+        mm2ResGm.SetGlobalBuffer(
+            (__gm__ MM2_OUT_T *)(workspace + offset +
+                                 aiCoreIdx * dbWorkspaceRatio * constInfo.bmm2ResUbSize * sizeof(MM2_OUT_T)));
+        offset += GetBlockNum() * dbWorkspaceRatio * constInfo.bmm2ResUbSize * sizeof(MM2_OUT_T);
 
-    vec2ResGm.SetGlobalBuffer(
-        (__gm__ T *)(workspace + offset + aiCoreIdx * dbWorkspaceRatio * constInfo.bmm2ResUbSize * sizeof(T)));
-    offset += GetBlockNum() * dbWorkspaceRatio * constInfo.bmm2ResUbSize * sizeof(T);
+        vec2ResGm.SetGlobalBuffer(
+            (__gm__ T *)(workspace + offset + aiCoreIdx * dbWorkspaceRatio * constInfo.bmm2ResUbSize * sizeof(T)));
+        offset += GetBlockNum() * dbWorkspaceRatio * constInfo.bmm2ResUbSize * sizeof(T);
+    }
 
     kvMergeGm_.SetGlobalBuffer(
         (__gm__ KV_T *)(workspace + offset + aiCoreIdx * 512 * 512 * MERGE_CACHE_GM_BUF_NUM * sizeof(KV_T)));
@@ -615,7 +631,7 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::CalcParams(uint32_t loop, u
     info.n2IdxReal = tempLoopInfo.n2Idx;
 
     info.gS1Idx = tempLoopInfo.gS1Idx;
-    info.s1Idx = tempLoopInfo.gS1Idx / constInfo.gSize;
+    info.s1Idx = tempLoopInfo.s1StartIdx;
     info.s2Idx = s2LoopIdx;
     info.curSInnerLoopTimes = tempLoopInfo.s2LoopTimes;
     info.tndIsS2SplitCore = tempLoopInfo.tndIsS2SplitCore;
@@ -648,8 +664,8 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::CalcParams(uint32_t loop, u
     uint64_t tndBIdxOffsetForCmpKV = tempLoopInfo.actualSeqCmpKVPrefixSum * constInfo.kvHeadNum * constInfo.headDim;
 
     if (info.isFirstSInnerLoop) {
-        uint64_t s1HeadOffset = (info.gS1Idx / constInfo.gSize) * constInfo.qHeadNum;
-        uint64_t qHeadOffset = info.n2Idx * constInfo.gSize + info.gS1Idx % constInfo.gSize;
+        uint64_t s1HeadOffset = static_cast<uint64_t>(info.s1Idx) * constInfo.qHeadNum;
+        uint64_t qHeadOffset = static_cast<uint64_t>(info.n2Idx) * constInfo.gSize;
         tensorACoreOffset = tndBIdxOffsetForQ + (s1HeadOffset + qHeadOffset) * constInfo.headDim;
         tensorBCoreOffset = tndBIdxOffsetForKV + info.n2Idx * constInfo.headDim; // 当前为PA场景，该变量失效
         tensorCmpBCoreOffset = tndBIdxOffsetForCmpKV + info.n2Idx * constInfo.headDim;
@@ -680,7 +696,7 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::CalcParams(uint32_t loop, u
             info.actualSingleProcessSInnerSize = constInfo.s2BaseSize;
         }
         info.s2StartPoint = tempLoopInfo.oriMaskLeft;
-        info.cmpS2IdLimit = (tempLoopInfo.cmpMaskRight + tempLoopInfo.s1EndIdx + 1) / constInfo.cmpRatio;
+        info.cmpS2IdLimit = tempLoopInfo.cmpS2IdLimit;
     } else {
         info.isOriOnly = false;
         info.relativeS2Idx = info.s2Idx - tempLoopInfo.oriLoopTimes;
@@ -691,7 +707,7 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::CalcParams(uint32_t loop, u
             info.actualSingleProcessSInnerSize = constInfo.s2BaseSize;
         }
         info.s2StartPoint = 0;
-        info.cmpS2IdLimit = (tempLoopInfo.cmpMaskRight + tempLoopInfo.s1EndIdx + 1) / constInfo.cmpRatio;
+        info.cmpS2IdLimit = tempLoopInfo.cmpS2IdLimit;
         if constexpr (HEAD_RATIO_ONE) {
             info.v0S2Start = static_cast<int32_t>(s2Offset);
             info.v0S2DealSize = static_cast<int32_t>(info.actualSingleProcessSInnerSize);
@@ -700,7 +716,7 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::CalcParams(uint32_t loop, u
             if (s2LoopIdx + 1 == tempLoopInfo.s2LoopTimes && s2LoopIdx == 2) {
                 info.v0S2Start = 512;
             }
-            info.v0S2DealSize = 512;
+            info.v0S2DealSize = static_cast<int32_t>(info.actualSingleProcessSInnerSize);
         }
     }
 
@@ -715,7 +731,8 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::CalcParams(uint32_t loop, u
 template <typename SMLAT>
 __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::ComputeMm1(const RunInfo &info)
 {
-    uint32_t nBufferLoopTimes = CeilDiv(info.actMBaseSize, constInfo.nBufferMBaseSize);
+    uint32_t nBufferLoopTimes = (likely(info.actMBaseSize <= N_BUFFER_M_BASIC_SIZE)) ? 1U :
+                                CeilDiv(info.actMBaseSize, constInfo.nBufferMBaseSize);
     uint32_t nBufferTail = info.actMBaseSize - (nBufferLoopTimes - 1) * constInfo.nBufferMBaseSize;
     for (uint32_t i = 0; i < nBufferLoopTimes; i++) {
         MSplitInfo mSplitInfo;
@@ -734,9 +751,13 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::ComputeMm1(const RunInfo &i
 template <typename SMLAT>
 __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::ComputeMm2(const RunInfo &info)
 {
-    uint32_t nBufferLoopTimes = (info.actMBaseSize + constInfo.nBufferMBaseSize - 1) / constInfo.nBufferMBaseSize;
-    uint32_t nBufferTail = info.actMBaseSize - (nBufferLoopTimes - 1) * constInfo.nBufferMBaseSize;
-    for (uint32_t i = 0; i < nBufferLoopTimes; i++) {
+    if constexpr (!HEAD_RATIO_ONE) {
+        cubeBlock.InitMm2GlobalTensor(vec1ResGm, ((info.loop & 2U) == 0U) ? mm2ResGm : vec2ResGm, attentionOutGm);
+    }
+    uint32_t nBufferLoopTimes = (likely(info.actMBaseSize <= N_BUFFER_M_BASIC_SIZE)) ? 1U :
+                                ((info.actMBaseSize + constInfo.nBufferMBaseSize - 1U) / constInfo.nBufferMBaseSize);
+    uint32_t nBufferTail = info.actMBaseSize - (nBufferLoopTimes - 1U) * constInfo.nBufferMBaseSize;
+    for (uint32_t i = 0U; i < nBufferLoopTimes; i++) {
         MSplitInfo mSplitInfo;
         mSplitInfo.nBufferStartM = i * constInfo.nBufferMBaseSize;
         mSplitInfo.nBufferDealM = (i + 1 != nBufferLoopTimes) ? constInfo.nBufferMBaseSize : nBufferTail;
@@ -793,10 +814,16 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::ProcessBalance()
     bool globalLoopStart = true;
 
     if ASCEND_IS_AIC {
-        CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
-        CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
-        CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
-        CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
+        if constexpr (!HEAD_RATIO_ONE) {
+            CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
+            CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
+            CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
+        } else {
+            CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
+            CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
+            CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
+            CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
+        }
     }
 
     // 适配左闭右开
@@ -819,27 +846,31 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::ProcessBalance()
         gS1LoopEnd = (bN2LoopIdx + 1 == constInfo.bN2End && constInfo.gS1End != 0) ? constInfo.gS1End : gS1SplitNum;
         // 当处于最后一个BN2且当前S1为0时，需要进入循环计算preload导致的未完成的部分
         gS1LoopEnd = isS1ZeroAndLastBatch ? gS1LoopEnd + 1 : gS1LoopEnd;
+        int32_t batchActOriS2Size = 0;
+        int32_t batchActCmpS2Size = 0;
+        int32_t batchCmpMaskRight = 0;
+        if (constInfo.gS1Start < gS1LoopEnd) {
+            batchActOriS2Size = GetActualSeqLenKV(tempLoopInfo.bIdx);
+            batchActCmpS2Size = GetActualSeqLenCmpKV(tempLoopInfo.bIdx, batchActOriS2Size);
+            int32_t batchCmpMaskS2Size =
+                GetCmpMaskS2Size(tempLoopInfo.bIdx, batchActOriS2Size, batchActCmpS2Size);
+            batchCmpMaskRight = batchCmpMaskS2Size - tempLoopInfo.actS1Size;
+        }
+        int32_t batchOriBase = batchActOriS2Size - tempLoopInfo.actS1Size;
         for (uint32_t gS1LoopIdx = constInfo.gS1Start; gS1LoopIdx < gS1LoopEnd; gS1LoopIdx++) {
-            tempLoopInfo.actOriS2Size = GetActualSeqLenKV(tempLoopInfo.bIdx);
-            tempLoopInfo.actCmpS2Size = GetActualSeqLenCmpKV(tempLoopInfo.bIdx, tempLoopInfo.actOriS2Size);
-            // 计算需要的数据, 避免重复计算
+            tempLoopInfo.actOriS2Size = batchActOriS2Size;
+            tempLoopInfo.actCmpS2Size = batchActCmpS2Size;
             tempLoopInfo.gS1Idx = gS1LoopIdx * constInfo.mBaseSize;
-            tempLoopInfo.s1StartIdx = tempLoopInfo.gS1Idx / constInfo.gSize;
+            tempLoopInfo.s1StartIdx = gS1LoopIdx;
             tempLoopInfo.s1EndIdx =
-                Min((tempLoopInfo.s1StartIdx + constInfo.mBaseSize / constInfo.gSize - 1), tempLoopInfo.actS1Size - 1);
+                (tempLoopInfo.actS1Size > 0 && gS1LoopIdx < static_cast<uint32_t>(tempLoopInfo.actS1Size)) ?
+                    gS1LoopIdx :
+                    static_cast<uint32_t>(tempLoopInfo.actS1Size - 1);
 
-            // 此处均为闭区间
-            tempLoopInfo.oriMaskRight = tempLoopInfo.actOriS2Size - tempLoopInfo.actS1Size +
-                                        static_cast<int32_t>(tempLoopInfo.s1EndIdx) + constInfo.oriWinRight;
-            tempLoopInfo.oriMaskLeft = Max(tempLoopInfo.actOriS2Size - tempLoopInfo.actS1Size +
-                                               static_cast<int32_t>(tempLoopInfo.s1EndIdx) - constInfo.oriWinLeft,
-                                           0);
-            // SWA bounded replay: in band mode a supplied ori_topk_length is how
-            // many ori KV entries this query token may see. Keep that many ending
-            // at the same right edge; max() keeps ori_win_left as the upper
-            // bound, so this only ever narrows. The row is the token here, since
-            // this template runs one S1 row per tile (mBaseSize == gSize).
-            if (constInfo.hasOriTopkLength && constInfo.oriMaskMode == 4U) {
+            int32_t oriPos = batchOriBase + static_cast<int32_t>(tempLoopInfo.s1EndIdx);
+            tempLoopInfo.oriMaskRight = oriPos + constInfo.oriWinRight;
+            tempLoopInfo.oriMaskLeft = Max(oriPos - constInfo.oriWinLeft, 0);
+            if (unlikely(constInfo.hasOriTopkLength && constInfo.oriMaskMode == 4U)) {
                 uint64_t qTokenOffset =
                     tempLoopInfo.actualSeqQPrefixSum + static_cast<uint64_t>(tempLoopInfo.s1EndIdx);
                 int32_t rowLen =
@@ -848,9 +879,7 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::ProcessBalance()
                     tempLoopInfo.oriMaskLeft = Max(tempLoopInfo.oriMaskLeft, tempLoopInfo.oriMaskRight - rowLen + 1);
                 }
             }
-            int32_t cmpMaskS2Size =
-                GetCmpMaskS2Size(tempLoopInfo.bIdx, tempLoopInfo.actOriS2Size, tempLoopInfo.actCmpS2Size);
-            tempLoopInfo.cmpMaskRight = cmpMaskS2Size - tempLoopInfo.actS1Size;
+            tempLoopInfo.cmpMaskRight = batchCmpMaskRight;
             GetSparseActualSeqLen();
             UpdateInnerLoopCond();
 
@@ -859,7 +888,7 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::ProcessBalance()
             uint32_t cmpSplitNum = 0;
             uint32_t cmpS2Size = 0;
             bool isEnd = (bN2LoopIdx + 1 == constInfo.bN2End) && (gS1LoopIdx + 1 == gS1LoopEnd);
-            if (tempLoopInfo.curActSeqLenIsZero) {
+            if (unlikely(tempLoopInfo.curActSeqLenIsZero)) {
                 if ASCEND_IS_AIV {
                     InitAllZeroOutput(tempLoopInfo.bIdx, tempLoopInfo.s1StartIdx, tempLoopInfo.n2Idx);
                 }
@@ -867,32 +896,23 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::ProcessBalance()
                     continue;
                 }
             } else {
-                oriSplitNum = CeilDiv(oriS2Size, constInfo.s2BaseSize);
+                oriSplitNum = (constInfo.s2BaseSize == 512U) ? ((oriS2Size + 511U) >> 9) :
+                                                               CeilDiv(oriS2Size, constInfo.s2BaseSize);
                 cmpS2Size = tempLoopInfo.actCmpS2Size;
-                cmpSplitNum = CeilDiv(cmpS2Size, constInfo.s2BaseSize);
+                cmpSplitNum = (constInfo.s2BaseSize == 512U) ? ((cmpS2Size + 511U) >> 9) :
+                                                               CeilDiv(cmpS2Size, constInfo.s2BaseSize);
             }
 
             uint32_t s2SplitNum = oriSplitNum + cmpSplitNum;
-            constexpr uint32_t V0_SPLIT = 32; // align to 32
-            uint32_t v0OriSize = CeilDiv(oriS2Size * cmpS2Size, oriS2Size + cmpS2Size);
-            if (cmpS2Size > V0_SPLIT * oriSplitNum) {
-                v0OriSize = SMLAAlign(v0OriSize, V0_SPLIT * oriSplitNum);
-            }
-            uint32_t v0CmpSize = cmpS2Size - v0OriSize;
-
             tempLoopInfo.oriLoopTimes = oriSplitNum;
             tempLoopInfo.cmpLoopTimes = cmpSplitNum;
             tempLoopInfo.s2LoopTimes = s2SplitNum;
-            tempLoopInfo.v0OriSize = v0OriSize;
-            tempLoopInfo.v0CmpSize = v0CmpSize;
 
             uint32_t s2LoopEnd = (isEnd && constInfo.s2End != 0) ? constInfo.s2End : tempLoopInfo.s2LoopTimes;
             tempLoopInfo.s2LoopTimes = s2LoopEnd;
-            // 分核修改后需要打开
-            // 当前s2是否被切，决定了输出是否要写到attenOut上
             tempLoopInfo.tndIsS2SplitCore = ((constInfo.s2Start == 0) && (s2LoopEnd == s2SplitNum)) ? false : true;
             tempLoopInfo.tndCoreStartKVSplitPos = globalLoopStart ? constInfo.coreStartKVSplitPos : 0;
-            uint32_t extraLoop = isEnd ? 2 : 0;
+            uint32_t extraLoop = isEnd ? (HEAD_RATIO_ONE ? 2U : 4U) : 0U;
             uint32_t curTopKIdx = 0;
             for (uint32_t s2LoopIdx = constInfo.s2Start; s2LoopIdx < (s2LoopEnd + extraLoop); s2LoopIdx++) {
                 PreloadPipeline(gloop, cmpLoop, constInfo.s2Start, s2LoopIdx, extraInfo);
@@ -907,10 +927,16 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::ProcessBalance()
         constInfo.gS1Start = 0;
     }
     if ASCEND_IS_AIV {
-        CrossCoreWaitFlag(3);
-        CrossCoreWaitFlag(3);
-        CrossCoreWaitFlag(3);
-        CrossCoreWaitFlag(3);
+        if constexpr (!HEAD_RATIO_ONE) {
+            CrossCoreWaitFlag(3);
+            CrossCoreWaitFlag(3);
+            CrossCoreWaitFlag(3);
+        } else {
+            CrossCoreWaitFlag(3);
+            CrossCoreWaitFlag(3);
+            CrossCoreWaitFlag(3);
+            CrossCoreWaitFlag(3);
+        }
     }
 }
 
@@ -919,46 +945,47 @@ __aicore__ inline void SparseFlashMlaVllmCsa<SMLAT>::PreloadPipeline(uint32_t lo
                                                                  uint64_t s2LoopIdx,
                                                                  RunInfo extraInfo[SMLA_PRELOAD_TASK_CACHE_SIZE])
 {
-    RunInfo &extraInfo0 = extraInfo[loop % SMLA_PRELOAD_TASK_CACHE_SIZE];       // 本轮任务
-    RunInfo &extraInfo2 = extraInfo[(loop + 2) % SMLA_PRELOAD_TASK_CACHE_SIZE]; // 上一轮任务
-    RunInfo &extraInfo1 = extraInfo[(loop + 1) % SMLA_PRELOAD_TASK_CACHE_SIZE]; // 上两轮任务
-
-    CalcParams(loop, cmpLoop, s2Start, s2LoopIdx, extraInfo0);
     if constexpr (!HEAD_RATIO_ONE) {
-        if (extraInfo0.isValid) {
-            if ASCEND_IS_AIC {
-                if (!extraInfo0.isOriOnly) {
+        RunInfo &stage0 = extraInfo[loop & 7U];
+        RunInfo &stage2 = extraInfo[(loop + 6U) & 7U];
+        RunInfo &stage3 = extraInfo[(loop + 5U) & 7U];
+        RunInfo &stage4 = extraInfo[(loop + 4U) & 7U];
+
+        CalcParams(loop, cmpLoop, s2Start, s2LoopIdx, stage0);
+        if ASCEND_IS_AIC {
+            if (stage2.isValid) {
+                if (!stage2.isOriOnly) {
                     CrossCoreWaitFlag(constInfo.syncV0C1);
                 }
-                ComputeMm1(extraInfo0);
-            } else {
-                if (extraInfo0.isFirstSInnerLoop) {
-                    CrossCoreWaitFlag(3);
-                }
-                vectorBlock.ProcessVec0L(extraInfo0);
-                if (!extraInfo0.isOriOnly) {
-                    CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE3>(constInfo.syncV0C1);
-                }
+                ComputeMm1(stage2);
             }
-        }
-        if (extraInfo2.isValid) {
-            if ASCEND_IS_AIV {
-                vectorBlock.ProcessVec1L(extraInfo2);
-            }
-            if ASCEND_IS_AIC {
-                ComputeMm2(extraInfo2);
-                if (extraInfo2.isLastS2Loop) {
+            if (stage3.isValid) {
+                ComputeMm2(stage3);
+                if (!stage3.isOriOnly) {
                     CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE2>(3);
                 }
             }
-        }
-        if (extraInfo1.isValid) {
-            if ASCEND_IS_AIV {
-                vectorBlock.ProcessVec2L(extraInfo1);
+        } else {
+            // 5-stage pipeline: Vec0 is 2 full steps ahead of MM1 (zero AIC wait on syncV0C1!).
+            // Vec1(stage3) runs FIRST (unblocks MM2(stage3) & releases flag3 before Vec0(stage0) waits!).
+            if (stage3.isValid) {
+                vectorBlock.ProcessVec1L(stage3);
             }
-            extraInfo1.isValid = false;
+            if (stage0.isValid && !stage0.isOriOnly) {
+                CrossCoreWaitFlag(3);
+                vectorBlock.ProcessVec0L(stage0);
+                CrossCoreSetFlag<ConstInfo::SMLA_SYNC_MODE2, PIPE_MTE3>(constInfo.syncV0C1);
+            }
+            if (stage4.isValid) {
+                vectorBlock.ProcessVec2L(stage4);
+            }
         }
+        stage4.isValid = false;
     } else {
+        RunInfo &extraInfo0 = extraInfo[loop % SMLA_PRELOAD_TASK_CACHE_SIZE];
+        RunInfo &extraInfo2 = extraInfo[(loop + 2) % SMLA_PRELOAD_TASK_CACHE_SIZE];
+        RunInfo &extraInfo1 = extraInfo[(loop + 1) % SMLA_PRELOAD_TASK_CACHE_SIZE];
+        CalcParams(loop, cmpLoop, s2Start, s2LoopIdx, extraInfo0);
         if (extraInfo0.isValid) {
             if ASCEND_IS_AIV {
                 if (extraInfo0.isFirstSInnerLoop) {

@@ -70,6 +70,8 @@ public:
     template <bool USE_PHYSICAL_CACHE>
     __aicore__ inline void ProcessVec0LImpl(const RunInfo &runInfo, int64_t s2GmStartOffset, int64_t s2GmLimit);
     __aicore__ inline bool PrepareVec0AddressCache(int64_t topkGmBaseOffset, const RunInfo &runInfo);
+    __aicore__ inline bool PrepareVec0TokenCache(int64_t topkGmBaseOffset, int64_t s2GmStartOffset,
+                                                 int64_t localCount, const RunInfo &runInfo);
     __aicore__ inline void CopyInKvFromPhysicalCache(int64_t &mte2Size, int64_t mte3Size,
                                                   int64_t mergeMte3Idx, int64_t cacheIdx0, int64_t cacheIdx1);
     __aicore__ inline int64_t GetKeyGmOffset(int64_t realS2Idx, const RunInfo &runInfo, int64_t s2IdLimit);
@@ -136,8 +138,11 @@ private:
     static constexpr uint64_t SYNC_INPUT_BUF2_PONG_FLAG = 5;
     static constexpr uint64_t SYNC_OUTPUT_BUF1_FLAG = 4;
     static constexpr uint64_t SYNC_OUTPUT_BUF2_FLAG = 5;
+    static constexpr uint64_t SYNC_VEC2_GM_FLAG = 6;
     static constexpr uint64_t SYNC_SINKS_BUF_FLAG = 6;
     static constexpr uint64_t SYNC_INPUT_V0BUF_FLAG = 7;
+    static constexpr uint32_t V0_CACHED_BT_OFFSET = 512U;
+    static constexpr uint32_t V0_CACHED_BT_MAX_BLOCKS = 1536U;
     static constexpr uint32_t INPUT1_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_32K;
     static constexpr uint32_t INPUT2_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_16K;
     static constexpr uint32_t SOFTMAX_TMP_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_1K;
@@ -209,10 +214,18 @@ private:
     LocalTensor<SINKS_T> sinksBrcbUb;
 
     LocalTensor<int32_t> v0PhysicalCacheUb_;
+    LocalTensor<int32_t> v0TokCacheUb_;
+    LocalTensor<int32_t> v0CachedBtUb_;
     int64_t v0CachedTopkBase_ = -1;
+    int32_t v0CachedBtBIdx_ = -1;
     bool v0PhysicalCacheValid_ = false;
+    bool v0CanVecToken_ = false;
+    bool v0CanCacheBt_ = false;
+    bool prevWroteRing_ = false;
     int32_t shiftRightNum_ = 0;
     uint32_t mergeMte3Idx = 0;
+    uint32_t cachedSinkHeadIdx_ = 0xFFFFFFFFU;
+    uint32_t cachedSinkDealM_ = 0U;
 };
 
 template <typename SMLAT>
@@ -241,15 +254,6 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::InitBuffers(TPipe *pipe)
     // 分配256+N1大小内存，其中256是m轴VEC最大切块
     pipe->InitBuffer(sinksBrcbBuff, MAX_N1_SIZE * sizeof(SINKS_T) * BLOCK_ELEMENT_NUM * 3U);
 
-    if constexpr (IS_VEC_S2PHYADDR) {
-        shiftRightNum_ = 0;
-        for (uint64_t blockSize = constInfo.paCmpBlockSize; blockSize > 1U; blockSize >>= 1U) {
-            ++shiftRightNum_;
-        }
-        pipe->InitBuffer(v0PhysicalCacheBuff, V0_CACHE_TOPK_PER_AIV * sizeof(int32_t));
-        v0PhysicalCacheUb_ = v0PhysicalCacheBuff.Get<int32_t>();
-    }
-
     softmaxMaxUb = softmaxMaxBuff.Get<T>();
     softmaxSumUb = softmaxSumBuff.Get<T>();
     softmaxExpUb = softmaxExpBuff.Get<T>();
@@ -260,6 +264,23 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::InitBuffers(TPipe *pipe)
     kvMergUb_ = inputBuff2.Get<KV_T>();
 
     v0ValidSizeUb_ = v0ValidSizeBuff.Get<int32_t>();
+    v0TokCacheUb_ = v0ValidSizeUb_;
+    v0CachedBtUb_ = v0ValidSizeUb_[V0_CACHED_BT_OFFSET];
+    if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
+        uint64_t bs = constInfo.paCmpBlockSize;
+        bool isPow2 = (bs > 0ULL) && ((bs & (bs - 1ULL)) == 0ULL);
+        v0CanVecToken_ = isPow2 && (constInfo.sparseBlockSize == 1) && (constInfo.kvHeadNum == 1ULL) &&
+                         (constInfo.cmpMaxBlockNumPerBatch > 0U) &&
+                         (constInfo.cmpMaxBlockNumPerBatch <= 4096U) &&
+                         (constInfo.cmpKvStride0 == bs * constInfo.headDim);
+        v0CanCacheBt_ = v0CanVecToken_ && (constInfo.cmpMaxBlockNumPerBatch <= V0_CACHED_BT_MAX_BLOCKS);
+        shiftRightNum_ = 0;
+        if (isPow2) {
+            for (uint64_t tmp = bs; tmp > 1ULL; tmp >>= 1ULL) {
+                ++shiftRightNum_;
+            }
+        }
+    }
 
     sinksUb = sinksBuff.Get<SINKS_T>();
     sinksBrcbUb = sinksBrcbBuff.Get<SINKS_T>();
@@ -531,9 +552,15 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec1SingleBuf(const RunInf
     uint32_t loopCount = (mSplitInfo.vecDealM + mSplitSize - 1) / mSplitSize;
     uint32_t tailSplitSize = mSplitInfo.vecDealM - (loopCount - 1) * mSplitSize;
 
-    uint32_t sinkHeadIdx =
-        (info.n2IdxReal * constInfo.gSize + mSplitInfo.nBufferStartM + mSplitInfo.vecStartM) % constInfo.qHeadNum;
-    SliceAndContactSinksValue(sinkHeadIdx, mSplitInfo.vecDealM);
+    if (info.isFirstSInnerLoop) {
+        uint32_t sinkHeadIdx =
+            (info.n2IdxReal * constInfo.gSize + mSplitInfo.nBufferStartM + mSplitInfo.vecStartM) % constInfo.qHeadNum;
+        if (unlikely(sinkHeadIdx != cachedSinkHeadIdx_ || mSplitInfo.vecDealM != cachedSinkDealM_)) {
+            SliceAndContactSinksValue(sinkHeadIdx, mSplitInfo.vecDealM);
+            cachedSinkHeadIdx_ = sinkHeadIdx;
+            cachedSinkDealM_ = mSplitInfo.vecDealM;
+        }
+    }
 
     for (uint32_t i = 0, dealSize = mSplitSize; i < loopCount; i++) {
         if (i == (loopCount - 1)) {
@@ -625,6 +652,105 @@ __aicore__ inline bool SMLAVectorBlock<SMLAT>::PrepareVec0AddressCache(int64_t t
     v0CachedTopkBase_ = topkGmBaseOffset;
     v0PhysicalCacheValid_ = true;
     return v0PhysicalCacheValid_;
+}
+
+template <typename SMLAT>
+__aicore__ inline bool SMLAVectorBlock<SMLAT>::PrepareVec0TokenCache(int64_t topkGmBaseOffset,
+                                                                     int64_t s2GmStartOffset,
+                                                                     int64_t localCount,
+                                                                     const RunInfo &runInfo)
+{
+    if (localCount <= 0 || localCount > 256) {
+        return false;
+    }
+    int64_t cacheKey = (topkGmBaseOffset << 10) | (s2GmStartOffset & 0x3FF);
+    if (v0CachedTopkBase_ == cacheKey && v0PhysicalCacheValid_) {
+        return true;
+    }
+    v0PhysicalCacheValid_ = false;
+    uint32_t cntAlign = static_cast<uint32_t>((localCount + 7) & ~7);
+
+    WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG);
+    LocalTensor<int32_t> inBuf0 = inputBuff1.Get<int32_t>();
+    DataCopyExtParams copyParams;
+    copyParams.blockCount = 1;
+    copyParams.srcStride = 0;
+    copyParams.dstStride = 0;
+    DataCopyPadExtParams<int32_t> padParams{false, 0, 0, 0};
+
+    LocalTensor<int32_t> btUb;
+    LocalTensor<int32_t> sparseIdxUb;
+    if (v0CanCacheBt_) {
+        btUb = v0CachedBtUb_;
+        sparseIdxUb = inBuf0;
+        if (unlikely(static_cast<int32_t>(runInfo.bIdx) != v0CachedBtBIdx_)) {
+            copyParams.blockLen = constInfo.cmpMaxBlockNumPerBatch * sizeof(int32_t);
+            DataCopyPad(btUb, cmpBlockTableGm_[runInfo.bIdx * constInfo.cmpMaxBlockNumPerBatch], copyParams, padParams);
+            v0CachedBtBIdx_ = static_cast<int32_t>(runInfo.bIdx);
+        }
+    } else {
+        btUb = inBuf0;
+        copyParams.blockLen = constInfo.cmpMaxBlockNumPerBatch * sizeof(int32_t);
+        DataCopyPad(btUb, cmpBlockTableGm_[runInfo.bIdx * constInfo.cmpMaxBlockNumPerBatch], copyParams, padParams);
+        uint32_t btAlign = (constInfo.cmpMaxBlockNumPerBatch + 15U) & ~15U;
+        sparseIdxUb = inBuf0[btAlign];
+    }
+
+    copyParams.blockLen = static_cast<uint32_t>(localCount * sizeof(int32_t));
+    DataCopyPad(sparseIdxUb, topkGm_[topkGmBaseOffset + s2GmStartOffset], copyParams, padParams);
+    SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_V0BUF_FLAG);
+    WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_V0BUF_FLAG);
+
+    if (unlikely(cntAlign > static_cast<uint32_t>(localCount))) {
+        SetFlag<AscendC::HardEvent::MTE2_S>(SYNC_INPUT_V0BUF_FLAG);
+        WaitFlag<AscendC::HardEvent::MTE2_S>(SYNC_INPUT_V0BUF_FLAG);
+        int32_t validPad = sparseIdxUb.GetValue(0);
+        for (uint32_t p = static_cast<uint32_t>(localCount); p < cntAlign; ++p) {
+            sparseIdxUb.SetValue(p, validPad);
+        }
+        SetFlag<AscendC::HardEvent::S_V>(SYNC_INPUT_V0BUF_FLAG);
+        WaitFlag<AscendC::HardEvent::S_V>(SYNC_INPUT_V0BUF_FLAG);
+    }
+
+    LocalTensor<int32_t> pageIdxUb = sparseIdxUb[256];
+    LocalTensor<int32_t> offsetUb = pageIdxUb[256];
+    LocalTensor<float> sparseFpUb = offsetUb[256].template ReinterpretCast<float>();
+    LocalTensor<float> reduceWork0 = sparseFpUb[256];
+    LocalTensor<float> reduceWork1 = reduceWork0[256];
+    LocalTensor<float> boundsUb = reduceWork1[256];
+
+    Cast(sparseFpUb, sparseIdxUb, RoundMode::CAST_NONE, cntAlign);
+    ShiftRight(pageIdxUb, sparseIdxUb, shiftRightNum_, cntAlign);
+    PipeBarrier<PIPE_V>();
+    ReduceMin(boundsUb, sparseFpUb, reduceWork0, cntAlign, false);
+    ReduceMax(boundsUb[8], sparseFpUb, reduceWork1, cntAlign, false);
+    SetFlag<AscendC::HardEvent::V_S>(SYNC_INPUT_V0BUF_FLAG);
+    ShiftLeft(offsetUb, pageIdxUb, shiftRightNum_, cntAlign);
+    PipeBarrier<PIPE_V>();
+    Sub(offsetUb, sparseIdxUb, offsetUb, cntAlign);
+    ShiftLeft(pageIdxUb, pageIdxUb, static_cast<int32_t>(2), cntAlign);
+    WaitFlag<AscendC::HardEvent::V_S>(SYNC_INPUT_V0BUF_FLAG);
+
+    int64_t indexLimit = Min(static_cast<int64_t>(runInfo.cmpS2IdLimit),
+                             static_cast<int64_t>(constInfo.cmpMaxBlockNumPerBatch) * constInfo.paCmpBlockSize);
+    if (unlikely(boundsUb.GetValue(0) < 0.0f || boundsUb.GetValue(8) >= static_cast<float>(indexLimit))) {
+        SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG);
+        v0CachedTopkBase_ = cacheKey;
+        return false;
+    }
+
+    PipeBarrier<PIPE_V>();
+    Gather(v0TokCacheUb_, btUb, pageIdxUb.template ReinterpretCast<uint32_t>(), 0, cntAlign);
+    PipeBarrier<PIPE_V>();
+    ShiftLeft(v0TokCacheUb_, v0TokCacheUb_, shiftRightNum_, cntAlign);
+    PipeBarrier<PIPE_V>();
+    Add(v0TokCacheUb_, v0TokCacheUb_, offsetUb, cntAlign);
+    SetFlag<AscendC::HardEvent::V_S>(SYNC_INPUT_V0BUF_FLAG);
+    WaitFlag<AscendC::HardEvent::V_S>(SYNC_INPUT_V0BUF_FLAG);
+    SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG);
+    v0CachedTopkBase_ = cacheKey;
+    v0PhysicalCacheValid_ = true;
+    return true;
 }
 
 template <typename SMLAT>
@@ -771,15 +897,10 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyOutMrgeResult(int64_t mte2Siz
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
     WaitFlag<AscendC::HardEvent::MTE2_MTE3>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
 
-    DataCopyExtParams dataCopyParams;
-    dataCopyParams.blockCount = mte2Size - mte3Size;
-    dataCopyParams.blockLen = constInfo.headDim * sizeof(KV_T);
-    dataCopyParams.srcStride = 0;
-    dataCopyParams.dstStride = 0;
-
-    DataCopyPad(kvMergeGm_[runInfo.cmpLoop % MERGE_CACHE_GM_BUF_NUM * 512 * 512 +
-                           (s2GmStartOffset + mte3Size) * constInfo.headDim],
-                kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T)], dataCopyParams);
+    DataCopy(kvMergeGm_[runInfo.cmpLoop % MERGE_CACHE_GM_BUF_NUM * 512 * 512 +
+                        (s2GmStartOffset + mte3Size) * constInfo.headDim],
+             kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T)],
+             static_cast<uint32_t>((mte2Size - mte3Size) * constInfo.headDim));
 }
 
 // b s1 k
@@ -797,14 +918,10 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec0L(const RunInfo &runIn
     if (s2GmStartOffset >= s2GmLimit) {
         return;
     }
-    if constexpr (IS_VEC_S2PHYADDR) {
-        // Only enabled kernels prepare and validate the cache at runtime.
-        if (runInfo.v0S2Start == 0 && runInfo.v0S2DealSize == V0_CACHE_MAX_TOPK_NUM &&
-            PrepareVec0AddressCache(runInfo.topKBaseOffset, runInfo)) {
-            ProcessVec0LImpl<true>(runInfo, s2GmStartOffset, s2GmLimit);
-        } else {
-            ProcessVec0LImpl<false>(runInfo, s2GmStartOffset, s2GmLimit);
-        }
+    int64_t topkGmBaseOffset = runInfo.topKBaseOffset + runInfo.v0S2Start;
+    int64_t localCount = s2GmLimit - s2GmStartOffset;
+    if (v0CanVecToken_ && PrepareVec0TokenCache(topkGmBaseOffset, s2GmStartOffset, localCount, runInfo)) {
+        ProcessVec0LImpl<true>(runInfo, s2GmStartOffset, s2GmLimit);
     } else {
         ProcessVec0LImpl<false>(runInfo, s2GmStartOffset, s2GmLimit);
     }
@@ -815,34 +932,73 @@ template <bool USE_PHYSICAL_CACHE>
 __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec0LImpl(
     const RunInfo &runInfo, int64_t s2GmStartOffset, int64_t s2GmLimit)
 {
+    if constexpr (USE_PHYSICAL_CACHE) {
+        const int64_t localCount = s2GmLimit - s2GmStartOffset;
+        const int64_t cmpGmBase = static_cast<int64_t>(runInfo.cmpLoop % MERGE_CACHE_GM_BUF_NUM) * 512 * 512 +
+                                  (s2GmStartOffset << 9);
+        DataCopyPadExtParams<KV_T> padParams{false, 0, 0, 0};
+        DataCopyExtParams pairParams;
+        pairParams.blockCount = 2;
+        pairParams.blockLen = 512U * sizeof(KV_T);
+        pairParams.dstStride = 0;
+
+        for (int64_t chunkStart = 0; chunkStart < localCount; chunkStart += 16) {
+            uint32_t slot = mergeMte3Idx & 1U;
+            WaitFlag<AscendC::HardEvent::MTE3_MTE2>(slot + SYNC_INPUT_BUF2_FLAG);
+            LocalTensor<KV_T> dstUb = kvMergUb_[slot * (INPUT2_BUFFER_OFFSET / sizeof(KV_T))];
+            int64_t chunkEnd = (chunkStart + 16 < localCount) ? (chunkStart + 16) : localCount;
+            int64_t pairEnd = chunkStart + ((chunkEnd - chunkStart) & ~1LL);
+            int64_t ubOff = 0;
+            for (int64_t idx = chunkStart; idx < pairEnd; idx += 2) {
+                int32_t t0 = v0TokCacheUb_.GetValue(idx);
+                int32_t t1 = v0TokCacheUb_.GetValue(idx + 1);
+                int32_t lo = (t0 < t1) ? t0 : t1;
+                int32_t hi = (t0 < t1) ? t1 : t0;
+                uint32_t gap = static_cast<uint32_t>(hi - lo - 1);
+                if (likely(gap < 0x200000U)) {
+                    pairParams.srcStride = gap << 10;
+                    DataCopyPad(dstUb[ubOff], cmpKvGm_[static_cast<int64_t>(lo) << 9], pairParams, padParams);
+                } else {
+                    DataCopy(dstUb[ubOff], cmpKvGm_[static_cast<int64_t>(t0) << 9], 512U);
+                    DataCopy(dstUb[ubOff + 512], cmpKvGm_[static_cast<int64_t>(t1) << 9], 512U);
+                }
+                ubOff += 1024;
+            }
+            if (unlikely(pairEnd < chunkEnd)) {
+                int32_t t0 = v0TokCacheUb_.GetValue(pairEnd);
+                DataCopy(dstUb[ubOff], cmpKvGm_[static_cast<int64_t>(t0) << 9], 512U);
+            }
+            SetFlag<AscendC::HardEvent::MTE2_MTE3>(slot + SYNC_INPUT_BUF2_FLAG);
+            WaitFlag<AscendC::HardEvent::MTE2_MTE3>(slot + SYNC_INPUT_BUF2_FLAG);
+            DataCopy(kvMergeGm_[cmpGmBase + (chunkStart << 9)], dstUb,
+                     static_cast<uint32_t>((chunkEnd - chunkStart) << 9));
+            SetFlag<AscendC::HardEvent::MTE3_MTE2>(slot + SYNC_INPUT_BUF2_FLAG);
+            mergeMte3Idx++;
+        }
+        return;
+    }
+
     int64_t topkGmBaseOffset = runInfo.topKBaseOffset + runInfo.v0S2Start;
     int64_t mte2Size = 0;
     int64_t mte3Size = 0;
     int64_t s2IdxArray0 = -1;
     int64_t s2IdxArray1 = -1;
     bool needWaitMte3ToMte2 = true;
-    // 处理两个基本块
     for (int64_t s2GmOffsetArray = s2GmStartOffset; s2GmOffsetArray < s2GmLimit;
          s2GmOffsetArray += 2 * constInfo.sparseBlockSize) {
         if (needWaitMte3ToMte2) {
             WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
             needWaitMte3ToMte2 = false;
         }
-        if constexpr (USE_PHYSICAL_CACHE) {
-            int64_t cacheIdx0 = runInfo.v0S2Start / constInfo.s2BaseSize * (constInfo.s2BaseSize / 2U) +
-                                s2GmOffsetArray - s2GmStartOffset;
-            CopyInKvFromPhysicalCache(mte2Size, mte3Size, mergeMte3Idx, cacheIdx0, cacheIdx0 + 1);
-        } else {
-            GetRealS2Idx(s2GmOffsetArray, s2IdxArray0, topkGmBaseOffset, runInfo);
-            if (unlikely(s2IdxArray0 < 0)) {
-                CopyOutMrgeResult(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
-                SetFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
-                mergeMte3Idx++;
-                break;
-            }
-            GetRealS2Idx(s2GmOffsetArray + constInfo.sparseBlockSize, s2IdxArray1, topkGmBaseOffset, runInfo);
-            CopyInKv(mte2Size, mte3Size, mergeMte3Idx, s2IdxArray0, s2IdxArray1, runInfo);
+        GetRealS2Idx(s2GmOffsetArray, s2IdxArray0, topkGmBaseOffset, runInfo);
+        if (unlikely(s2IdxArray0 < 0)) {
+            CopyOutMrgeResult(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
+            SetFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
+            mergeMte3Idx++;
+            break;
         }
+        GetRealS2Idx(s2GmOffsetArray + constInfo.sparseBlockSize, s2IdxArray1, topkGmBaseOffset, runInfo);
+        CopyInKv(mte2Size, mte3Size, mergeMte3Idx, s2IdxArray0, s2IdxArray1, runInfo);
         if ((mte2Size - mte3Size + 2 * constInfo.sparseBlockSize > 16) ||
             s2GmOffsetArray + 2 * constInfo.sparseBlockSize >= s2GmLimit) {
             CopyOutMrgeResult(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
@@ -858,7 +1014,8 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec0LImpl(
 template <typename SMLAT>
 __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec1L(const RunInfo &info)
 {
-    uint32_t nBufferLoopTimes = (info.actMBaseSize + constInfo.nBufferMBaseSize - 1) / constInfo.nBufferMBaseSize;
+    uint32_t nBufferLoopTimes = (likely(info.actMBaseSize <= constInfo.nBufferMBaseSize)) ? 1U :
+                                ((info.actMBaseSize + constInfo.nBufferMBaseSize - 1U) / constInfo.nBufferMBaseSize);
     uint32_t nBufferTail = info.actMBaseSize - (nBufferLoopTimes - 1) * constInfo.nBufferMBaseSize;
     for (uint32_t i = 0; i < nBufferLoopTimes; i++) {
         MSplitInfo mSplitInfo;
@@ -909,17 +1066,27 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec2SingleBuf(const RunInf
 template <typename SMLAT>
 __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec2L(const RunInfo &info)
 {
-    uint32_t nBufferLoopTimes = (info.actMBaseSize + constInfo.nBufferMBaseSize - 1) / constInfo.nBufferMBaseSize;
-    uint32_t nBufferTail = info.actMBaseSize - (nBufferLoopTimes - 1) * constInfo.nBufferMBaseSize;
-    for (uint32_t i = 0; i < nBufferLoopTimes; i++) {
+    uint32_t nBufferLoopTimes = (likely(info.actMBaseSize <= constInfo.nBufferMBaseSize)) ? 1U :
+                                ((info.actMBaseSize + constInfo.nBufferMBaseSize - 1U) / constInfo.nBufferMBaseSize);
+    if constexpr (!HEAD_RATIO_ONE) {
+        if (info.isFirstSInnerLoop && !info.isLastS2Loop) {
+            for (uint32_t i = 0U; i < nBufferLoopTimes; ++i) {
+                CrossCoreWaitFlag(constInfo.syncC2V2);
+            }
+            prevWroteRing_ = false;
+            return;
+        }
+    }
+    uint32_t nBufferTail = info.actMBaseSize - (nBufferLoopTimes - 1U) * constInfo.nBufferMBaseSize;
+    for (uint32_t i = 0U; i < nBufferLoopTimes; ++i) {
         MSplitInfo mSplitInfo;
         mSplitInfo.nBufferIdx = i;
         mSplitInfo.nBufferStartM = i * constInfo.nBufferMBaseSize;
-        mSplitInfo.nBufferDealM = (i + 1 != nBufferLoopTimes) ? constInfo.nBufferMBaseSize : nBufferTail;
+        mSplitInfo.nBufferDealM = (i + 1U != nBufferLoopTimes) ? constInfo.nBufferMBaseSize : nBufferTail;
 
-        mSplitInfo.vecDealM = (mSplitInfo.nBufferDealM <= 16) ? mSplitInfo.nBufferDealM :
-                                                                (((mSplitInfo.nBufferDealM + 15) / 16 + 1) / 2 * 16);
-        mSplitInfo.vecStartM = 0;
+        mSplitInfo.vecDealM = (mSplitInfo.nBufferDealM <= 16U) ? mSplitInfo.nBufferDealM :
+                                                                 (((mSplitInfo.nBufferDealM + 15U) / 16U + 1U) / 2U * 16U);
+        mSplitInfo.vecStartM = 0U;
         if (GetBlockIdx() % 2 == 1) {
             mSplitInfo.vecStartM = mSplitInfo.vecDealM;
             mSplitInfo.vecDealM = mSplitInfo.nBufferDealM - mSplitInfo.vecDealM;
@@ -931,6 +1098,7 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec2L(const RunInfo &info)
         }
         ProcessVec2SingleBuf(info, mSplitInfo);
     }
+    prevWroteRing_ = !info.isLastS2Loop;
 }
 
 template <typename SMLAT>
@@ -941,11 +1109,15 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec2Inner(const RunInfo &i
     if (mSplitSize > mDealSize) {
         mSplitSize = mDealSize;
     }
+    if (unlikely(!info.isFirstSInnerLoop && prevWroteRing_)) {
+        SetFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_VEC2_GM_FLAG);
+        WaitFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_VEC2_GM_FLAG);
+    }
 
-    uint32_t loopCount = (mDealSize + mSplitSize - 1) / mSplitSize;
-    uint32_t tailSplitSize = mDealSize - (loopCount - 1) * mSplitSize;
-    for (uint32_t i = 0, dealSize = mSplitSize; i < loopCount; i++) {
-        if (i == (loopCount - 1)) {
+    uint32_t loopCount = (mDealSize + mSplitSize - 1U) / mSplitSize;
+    uint32_t tailSplitSize = mDealSize - (loopCount - 1U) * mSplitSize;
+    for (uint32_t i = 0U, dealSize = mSplitSize; i < loopCount; ++i) {
+        if (i == (loopCount - 1U)) {
             dealSize = tailSplitSize;
         }
         DealBmm2ResBaseBlock(info, mSplitInfo, i * mSplitSize + mStartRow, dealSize, constInfo.headDim,
@@ -987,6 +1159,11 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::Bmm2DataCopyOutTrans(const RunInf
                                                                     uint32_t wsMStart, uint32_t dealRowCount,
                                                                     uint32_t columnCount, uint32_t actualColumnCount)
 {
+    if (likely(columnCount == actualColumnCount && ((actualColumnCount * sizeof(OUT_T)) % 32U == 0U))) {
+        DataCopy(attentionOutGm[info.attenOutOffset + static_cast<uint64_t>(wsMStart) * actualColumnCount],
+                 attenOutUb, dealRowCount * actualColumnCount);
+        return;
+    }
     DataCopyExtParams dataCopyParams;
     dataCopyParams.blockCount = dealRowCount;
     dataCopyParams.blockLen = actualColumnCount * sizeof(OUT_T);
@@ -1036,135 +1213,70 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::DealBmm2ResBaseBlock(const RunInf
                                                                     uint32_t startRow, uint32_t dealRowCount,
                                                                     uint32_t columnCount, uint32_t actualColumnCount)
 {
+    if (info.isFirstSInnerLoop && !info.isLastS2Loop) {
+        return;
+    }
     uint32_t vec2ComputeSize = dealRowCount * columnCount;
     uint32_t mStart = mSplitInfo.nBufferStartM + mSplitInfo.vecStartM + startRow;
-    uint64_t srcGmOffset = (info.loop % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + mStart * columnCount;
-    LocalTensor<MM2_OUT_T> tmpBmm2ResUb = inputBuff1.Get<MM2_OUT_T>();
-    tmpBmm2ResUb = tmpBmm2ResUb[pingpongFlag * INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T)];
-    WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-    DataCopy(tmpBmm2ResUb, mm2ResGm[srcGmOffset], vec2ComputeSize);
+    uint32_t inOutBaseOffset = mStart * columnCount;
+    uint32_t baseOffset = mSplitInfo.nBufferStartM / 2U + startRow;
+    uint32_t smSlot = info.loop % constInfo.preLoadNum;
+    uint32_t mm2CurSlot = HEAD_RATIO_ONE ? smSlot : (info.loop & 3U);
+    uint64_t srcGmOffset = static_cast<uint64_t>(mm2CurSlot) * constInfo.bmm2ResUbSize + inOutBaseOffset;
 
+    LocalTensor<MM2_OUT_T> inBufBase = inputBuff1.Get<MM2_OUT_T>();
+    uint32_t slotCur = pingpongFlag;
+    uint32_t slotPre = pingpongFlag ^ 1U;
+    LocalTensor<T> curUb = inBufBase[slotCur * (INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T))];
+    LocalTensor<T> preUb = inBufBase[slotPre * (INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T))];
+
+    WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + slotCur);
+    DataCopy(curUb, mm2ResGm[srcGmOffset], vec2ComputeSize);
+
+    if (!info.isFirstSInnerLoop) {
+        uint32_t mm2PreSlot = HEAD_RATIO_ONE ? ((info.loop - 1U) % constInfo.preLoadNum) : ((info.loop - 1U) & 3U);
+        uint64_t preGmOffset = static_cast<uint64_t>(mm2PreSlot) * constInfo.bmm2ResUbSize + inOutBaseOffset;
+        WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + slotPre);
+        DataCopy(preUb, mm2ResGm[preGmOffset], vec2ComputeSize);
+    }
     SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
+
+    LocalTensor<T> expUb = v0ValidSizeBuff.Get<T>()[256];
+    LocalTensor<T> tmpSumUb = v0ValidSizeBuff.Get<T>()[384];
+    uint32_t brcbRep = (dealRowCount + 7U) >> 3;
+    if (!info.isFirstSInnerLoop) {
+        Brcb(expUb, softmaxExpUb[smSlot * (SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T)) + baseOffset], brcbRep, {1, 8});
+    }
+    if (info.isLastS2Loop) {
+        Brcb(tmpSumUb, softmaxSumUb[smSlot * (SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T)) + baseOffset], brcbRep, {1, 8});
+    }
     WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
 
-    LocalTensor<T> bmm2ResUb = tmpBuff1.Get<T>();
-    bmm2ResUb.SetSize(vec2ComputeSize);
-    DataCopy(bmm2ResUb, tmpBmm2ResUb, vec2ComputeSize);
-    SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-    pingpongFlag ^= 1; // pingpong 0 1切换
-
-    uint32_t inOutBaseOffset = mStart * columnCount;
-    uint32_t baseOffset = mSplitInfo.nBufferStartM / 2 + startRow;
-
-    if constexpr (!HEAD_RATIO_ONE) {
-        if (!info.isFirstSInnerLoop) {
-            event_t eventIdMte2WaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
-            SetFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
-            WaitFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
-
-            LocalTensor<MM2_OUT_T> bmm2ResPreUb = inputBuff1.Get<MM2_OUT_T>();
-            bmm2ResPreUb = bmm2ResPreUb[pingpongFlag * INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T)];
-            WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-
-            uint64_t vec2ResGmOffset =
-                ((info.loop - 1) % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
-            DataCopy(bmm2ResPreUb, vec2ResGm[vec2ResGmOffset], vec2ComputeSize);
-
-            SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
-            WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
-
-            uint32_t idx = info.loop % (constInfo.preLoadNum);
-            LocalTensor<T> expUb = v0ValidSizeBuff.Get<T>()[384];
-            Brcb(expUb, softmaxExpUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset], (dealRowCount + 7) / 8,
-                 {1, 8});
-            PipeBarrier<PIPE_V>();
-
-            RowMuls(bmm2ResPreUb, bmm2ResPreUb, expUb, dealRowCount, columnCount, actualColumnCount);
-            AscendC::PipeBarrier<PIPE_V>();
-            Add(bmm2ResUb, bmm2ResUb, bmm2ResPreUb, vec2ComputeSize);
-            AscendC::PipeBarrier<PIPE_V>();
-
-            SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-            pingpongFlag ^= 1;
-        }
-
-        if (info.isLastS2Loop) {
-            uint32_t idx = info.loop % (constInfo.preLoadNum);
-            LocalTensor<T> tmpSumUb = v0ValidSizeBuff.Get<T>()[384];
-            Brcb(tmpSumUb, softmaxSumUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset],
-                 (dealRowCount + 7) / 8, {1, 8});
-            PipeBarrier<PIPE_V>();
-            RowDivs(bmm2ResUb, bmm2ResUb, tmpSumUb, dealRowCount, columnCount, actualColumnCount);
-            PipeBarrier<PIPE_V>();
-            Bmm2ResCopyOut(info, bmm2ResUb, mStart, dealRowCount, columnCount, actualColumnCount);
-        } else {
-            LocalTensor<T> outUb = outputBuff1.Get<T>();
-            WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-            DataCopy(outUb, bmm2ResUb, dealRowCount * columnCount);
-            SetFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-            WaitFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-            uint64_t vec2ResGmOffset = (info.loop % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
-            DataCopy(vec2ResGm[vec2ResGmOffset], outUb, vec2ComputeSize);
-            SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-        }
-    } else {
-        // 除第一个循环外，均需要更新中间计算结果
-        if (!info.isFirstSInnerLoop) {
-            event_t eventIdMte2WaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
-            SetFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
-            WaitFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
-
-            LocalTensor<MM2_OUT_T> bmm2ResPreUb = inputBuff1.Get<MM2_OUT_T>();
-            bmm2ResPreUb = bmm2ResPreUb[pingpongFlag * INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T)];
-            WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-
-            uint64_t accumGmOffset =
-                ((info.loop - 1) % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
-            DataCopy(bmm2ResPreUb, mm2ResGm[accumGmOffset], vec2ComputeSize);
-
-            SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
-            WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
-
-            uint32_t idx = info.loop % (constInfo.preLoadNum);
-            LocalTensor<T> expUb = v0ValidSizeBuff.Get<T>()[384]; // sumUb用临时内存 16 * 32B  = 512B
-            Brcb(expUb, softmaxExpUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset], (dealRowCount + 7) / 8,
-                 {1, 8});
-            PipeBarrier<PIPE_V>();
-
-            RowMuls(bmm2ResPreUb, bmm2ResPreUb, expUb, dealRowCount, columnCount, actualColumnCount);
-            AscendC::PipeBarrier<PIPE_V>();
-            Add(bmm2ResUb, bmm2ResUb, bmm2ResPreUb, vec2ComputeSize);
-            AscendC::PipeBarrier<PIPE_V>();
-
-            SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-            pingpongFlag ^= 1; // pingpong 0 1 切换
-        }
-
-        // 最后一次输出计算结果，否则将中间结果暂存至workspace
-        if (info.isLastS2Loop) {
-            uint32_t idx = info.loop % (constInfo.preLoadNum);
-            LocalTensor<T> tmpSumUb = v0ValidSizeBuff.Get<T>()[384]; // sumUb用临时内存 16 * 32B  = 512B
-            Brcb(tmpSumUb, softmaxSumUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset],
-                 (dealRowCount + 7) / 8, {1, 8});
-            PipeBarrier<PIPE_V>();
-            RowDivs(bmm2ResUb, bmm2ResUb, tmpSumUb, dealRowCount, columnCount, actualColumnCount);
-            PipeBarrier<PIPE_V>();
-            Bmm2ResCopyOut(info, bmm2ResUb, mStart, dealRowCount, columnCount, actualColumnCount);
-        } else if (!info.isFirstSInnerLoop) {
-            LocalTensor<T> outUb = outputBuff1.Get<T>();
-            WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-            DataCopy(outUb, bmm2ResUb, dealRowCount * columnCount);
-            SetFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-            WaitFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-            uint64_t accumGmOffset = (info.loop % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
-            DataCopy(mm2ResGm[accumGmOffset], outUb, vec2ComputeSize);
-            SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-            WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-            SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-        }
+    if (!info.isFirstSInnerLoop) {
+        PipeBarrier<PIPE_V>();
+        RowMuls(preUb, preUb, expUb, dealRowCount, columnCount, actualColumnCount);
+        PipeBarrier<PIPE_V>();
+        Add(curUb, curUb, preUb, vec2ComputeSize);
+        SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + slotPre);
     }
-}
 
+    if (info.isLastS2Loop) {
+        PipeBarrier<PIPE_V>();
+        RowDivs(curUb, curUb, tmpSumUb, dealRowCount, columnCount, actualColumnCount);
+        PipeBarrier<PIPE_V>();
+        Bmm2ResCopyOut(info, curUb, mStart, dealRowCount, columnCount, actualColumnCount);
+        SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + slotCur);
+    } else {
+        uint32_t evt = SYNC_INPUT_BUF1_FLAG + slotCur;
+        SetFlag<AscendC::HardEvent::V_MTE3>(evt);
+        WaitFlag<AscendC::HardEvent::V_MTE3>(evt);
+        DataCopy(mm2ResGm[srcGmOffset], curUb, vec2ComputeSize);
+        SetFlag<AscendC::HardEvent::MTE3_V>(evt);
+        WaitFlag<AscendC::HardEvent::MTE3_V>(evt);
+        SetFlag<AscendC::HardEvent::V_MTE2>(evt);
+    }
+    pingpongFlag = slotPre;
+}
 template <typename SMLAT>
 __aicore__ inline void SMLAVectorBlock<SMLAT>::RowDivs(LocalTensor<float> dstUb, LocalTensor<float> src0Ub,
                                                        LocalTensor<float> src1Ub, uint32_t dealRowCount,
