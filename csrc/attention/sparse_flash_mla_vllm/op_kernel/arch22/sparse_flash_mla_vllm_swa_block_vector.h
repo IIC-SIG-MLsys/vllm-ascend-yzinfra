@@ -130,7 +130,11 @@ private:
     static constexpr uint64_t SYNC_INPUT_BUF2_PONG_FLAG = 5;
     static constexpr uint64_t SYNC_OUTPUT_BUF1_FLAG = 4;
     static constexpr uint64_t SYNC_OUTPUT_BUF2_FLAG = 5;
+    static constexpr uint64_t SYNC_VEC2_GM_FLAG = 6;
     static constexpr uint64_t SYNC_SINKS_BUF_FLAG = 6;
+    static constexpr uint64_t SYNC_INPUT_V0BUF_FLAG = 7;
+    static constexpr uint32_t V0_CACHED_BT_OFFSET = 512U;
+    static constexpr uint32_t V0_CACHED_BT_MAX_BLOCKS = 1536U;
     static constexpr uint32_t INPUT1_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_32K;
     static constexpr uint32_t SOFTMAX_TMP_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_1K;
     static constexpr uint32_t BASE_BLOCK_MAX_ELEMENT_NUM = ConstInfo::BUFFER_SIZE_BYTE_32K / sizeof(T); // 32768/4=8096
@@ -194,7 +198,24 @@ private:
     LocalTensor<SINKS_T> sinksUb;
     LocalTensor<SINKS_T> sinksBrcbUb;
     LocalTensor<KV_T> kvMergUb_;
+    LocalTensor<int32_t> v0TokCacheUb_;
+    LocalTensor<int32_t> v0CachedBtUb_;
+    int32_t v0CachedBtBIdx_ = -1;
+    int32_t v0CachedOriLen_ = 0;
+    int32_t elewiseLenBIdx_ = -1;
+    int32_t elewiseLenVal_ = 0;
+    uint64_t cachedOriSpQTok_ = 0xFFFFFFFFFFFFFFFFULL;
+    uint32_t cachedOriSpN2_ = 0xFFFFFFFFU;
+    uint32_t cachedOriSpColStart_ = 0xFFFFFFFFU;
+    uint32_t cachedOriSpColEnd_ = 0U;
+    int32_t cachedOriSpRowLen_ = 0;
+    bool cachedOriSpAllValid_ = false;
+    bool v0CanVecOri_ = false;
+    bool v0CanCacheBt_ = false;
+    int32_t oriShiftRightNum_ = 0;
     uint32_t mergeMte3Idx = 0;
+    uint32_t cachedSinkHeadIdx_ = 0xFFFFFFFFU;
+    uint32_t cachedSinkDealM_ = 0U;
 };
 
 // ============================== init ==============================================
@@ -230,6 +251,23 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::InitBuffers(TPipe *pipe)
     sinksUb = sinksBuff.Get<SINKS_T>();
     sinksBrcbUb = sinksBrcbBuff.Get<SINKS_T>();
     kvMergUb_ = inputBuff1.Get<KV_T>();
+    v0TokCacheUb_ = v0ValidSizeBuff.Get<int32_t>();
+    v0CachedBtUb_ = v0TokCacheUb_[V0_CACHED_BT_OFFSET];
+    if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
+        uint64_t bs = constInfo.paOriBlockSize;
+        bool isPow2 = (bs > 0ULL) && ((bs & (bs - 1ULL)) == 0ULL);
+        oriShiftRightNum_ = 0;
+        if (isPow2) {
+            for (uint64_t tmp = bs; tmp > 1ULL; tmp >>= 1ULL) {
+                ++oriShiftRightNum_;
+            }
+        }
+        v0CanVecOri_ = isPow2 && (constInfo.sparseBlockSize == 1) && (constInfo.kvHeadNum == 1ULL) &&
+                       (constInfo.oriMaxBlockNumPerBatch > 0U) &&
+                       (constInfo.oriMaxBlockNumPerBatch <= V0_CACHED_BT_MAX_BLOCKS) &&
+                       (constInfo.oriKvStride0 == bs * constInfo.headDim);
+        v0CanCacheBt_ = v0CanVecOri_;
+    }
 }
 
 template <typename SMLAT>
@@ -255,17 +293,24 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::InitVec0GlobalTensor(GlobalTensor<
 template <typename SMLAT>
 __aicore__ inline int64_t SWAVectorBlock<SMLAT>::GetOriSparseKeyGmOffset(int32_t logicalIdx, const RunInfo &runInfo)
 {
-    if (logicalIdx < 0) {
+    if (logicalIdx < 0 || logicalIdx >= v0CachedOriLen_) {
         return -1;
     }
-    int32_t oriLenLimit = actualSeqLengthsKVGm.GetValue(runInfo.bIdx);
-    if (logicalIdx >= oriLenLimit) {
-        return -1;
+    uint64_t blockTableIdx;
+    uint64_t inBlockIdx;
+    if (constInfo.paOriBlockSize == 128ULL) {
+        blockTableIdx = static_cast<uint64_t>(logicalIdx) >> 7;
+        inBlockIdx = static_cast<uint64_t>(logicalIdx) & 127ULL;
+    } else if (constInfo.paOriBlockSize == 64ULL) {
+        blockTableIdx = static_cast<uint64_t>(logicalIdx) >> 6;
+        inBlockIdx = static_cast<uint64_t>(logicalIdx) & 63ULL;
+    } else {
+        blockTableIdx = static_cast<uint64_t>(logicalIdx) / constInfo.paOriBlockSize;
+        inBlockIdx = static_cast<uint64_t>(logicalIdx) % constInfo.paOriBlockSize;
     }
-    uint64_t blockTableIdx = static_cast<uint64_t>(logicalIdx) / constInfo.paOriBlockSize;
-    uint64_t inBlockIdx = static_cast<uint64_t>(logicalIdx) % constInfo.paOriBlockSize;
-    uint64_t idInBlockTable =
-        oriBlockTableGm_.GetValue(runInfo.bIdx * constInfo.oriMaxBlockNumPerBatch + blockTableIdx);
+    uint64_t idInBlockTable = (v0CanCacheBt_ && static_cast<int32_t>(runInfo.bIdx) == v0CachedBtBIdx_) ?
+        static_cast<uint64_t>(v0CachedBtUb_.GetValue(static_cast<uint32_t>(blockTableIdx))) :
+        static_cast<uint64_t>(oriBlockTableGm_.GetValue(runInfo.bIdx * constInfo.oriMaxBlockNumPerBatch + blockTableIdx));
     return static_cast<int64_t>(idInBlockTable * constInfo.oriKvStride0 +
                                 static_cast<uint64_t>(runInfo.n2IdxReal) * constInfo.headDim *
                                     constInfo.paOriBlockSize +
@@ -344,14 +389,10 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::CopyOutOriSparseMerge(int64_t mte2
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
     WaitFlag<AscendC::HardEvent::MTE2_MTE3>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
 
-    DataCopyExtParams dataCopyParams;
-    dataCopyParams.blockCount = static_cast<uint16_t>(mte2Size - mte3Size);
-    dataCopyParams.blockLen = constInfo.headDim * sizeof(KV_T);
-    dataCopyParams.srcStride = 0;
-    dataCopyParams.dstStride = 0;
-    DataCopyPad(kvMergeGm_[runInfo.cmpLoop % MERGE_CACHE_GM_BUF_NUM * MERGE_WORKSPACE_ROW_NUM * constInfo.headDim +
-                           (s2GmStartOffset + mte3Size) * constInfo.headDim],
-                kvMergUb_[mergeMte3Idx % 2 * INPUT1_BUFFER_OFFSET / sizeof(KV_T)], dataCopyParams);
+    DataCopy(kvMergeGm_[runInfo.cmpLoop % MERGE_CACHE_GM_BUF_NUM * MERGE_WORKSPACE_ROW_NUM * constInfo.headDim +
+                        (s2GmStartOffset + mte3Size) * constInfo.headDim],
+             kvMergUb_[mergeMte3Idx % 2 * INPUT1_BUFFER_OFFSET / sizeof(KV_T)],
+             static_cast<uint32_t>((mte2Size - mte3Size) * constInfo.headDim));
 }
 
 template <typename SMLAT>
@@ -398,8 +439,6 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::LoadOriSparseIndicesGmToUb(uint64_
 template <typename SMLAT>
 __aicore__ inline void SWAVectorBlock<SMLAT>::ProcessVec0L(const RunInfo &runInfo)
 {
-    // V0 shares inputBuff1 with V1. Complete all prior pipe activity before reuse.
-    PipeBarrier<PIPE_ALL>();
     int64_t s2ProcessSize = runInfo.v0S2DealSize;
     if (s2ProcessSize <= 0) {
         return;
@@ -416,37 +455,166 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::ProcessVec0L(const RunInfo &runInf
         return;
     }
 
-    LocalTensor<int32_t> sliceUb = v0ValidSizeBuff.Get<int32_t>();
-    LoadOriSparseIndicesGmToUb(runInfo.qTokenOffset, runInfo.n2IdxReal,
-                               sparseColStart + static_cast<uint32_t>(s2GmStartOffset),
-                               static_cast<int32_t>(s2GmLimit - s2GmStartOffset), sliceUb);
+    WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG);
+    WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_PONG_FLAG);
 
     int64_t s2LocalSize = s2GmLimit - s2GmStartOffset;
-    int64_t mte2Size = 0;
-    int64_t mte3Size = 0;
-    bool needWaitMte3ToMte2 = true;
-    for (int64_t s2GmOffsetArray = 0; s2GmOffsetArray < s2LocalSize; s2GmOffsetArray += 2 * constInfo.sparseBlockSize) {
-        if (needWaitMte3ToMte2) {
-            WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
-            needWaitMte3ToMte2 = false;
+    if (static_cast<int32_t>(runInfo.bIdx) != v0CachedBtBIdx_) {
+        v0CachedOriLen_ = actualSeqLengthsKVGm.GetValue(runInfo.bIdx);
+        if (v0CanCacheBt_) {
+            DataCopyExtParams btParams;
+            btParams.blockCount = 1;
+            btParams.blockLen = static_cast<uint32_t>(constInfo.oriMaxBlockNumPerBatch * sizeof(int32_t));
+            btParams.srcStride = 0;
+            btParams.dstStride = 0;
+            DataCopyPadExtParams<int32_t> btPad{false, 0, 0, 0};
+            DataCopyPad(v0CachedBtUb_, oriBlockTableGm_[runInfo.bIdx * constInfo.oriMaxBlockNumPerBatch], btParams,
+                        btPad);
         }
-        int32_t logicalIdx0 = sliceUb.GetValue(static_cast<uint32_t>(s2GmOffsetArray));
-        int32_t logicalIdx1 = -1;
-        if (s2GmOffsetArray + constInfo.sparseBlockSize < s2LocalSize) {
-            logicalIdx1 = sliceUb.GetValue(static_cast<uint32_t>(s2GmOffsetArray + constInfo.sparseBlockSize));
+        v0CachedBtBIdx_ = static_cast<int32_t>(runInfo.bIdx);
+    }
+
+    bool vecReady = false;
+    if (v0CanVecOri_ && s2LocalSize <= 256 &&
+        sparseColStart + static_cast<uint32_t>(s2GmLimit) <= constInfo.oriSparseIndexWidth) {
+        uint32_t cntAlign = static_cast<uint32_t>((s2LocalSize + 7) & ~7);
+        LocalTensor<int32_t> sparseIdxUb = tmpBuff1.Get<int32_t>();
+        uint64_t gmOffset = (runInfo.qTokenOffset * constInfo.kvHeadNum + runInfo.n2IdxReal) *
+                                constInfo.oriSparseIndexWidth +
+                            sparseColStart + static_cast<uint32_t>(s2GmStartOffset);
+        DataCopyExtParams idxParams;
+        idxParams.blockCount = 1;
+        idxParams.blockLen = static_cast<uint32_t>(s2LocalSize * sizeof(int32_t));
+        idxParams.srcStride = 0;
+        idxParams.dstStride = 0;
+        DataCopyPadExtParams<int32_t> idxPad{false, 0, 0, 0};
+        DataCopyPad(sparseIdxUb, oriSparseIndicesGm[gmOffset], idxParams, idxPad);
+        SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_V0BUF_FLAG);
+        WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_V0BUF_FLAG);
+
+        if (unlikely(cntAlign > static_cast<uint32_t>(s2LocalSize))) {
+            SetFlag<AscendC::HardEvent::MTE2_S>(SYNC_INPUT_V0BUF_FLAG);
+            WaitFlag<AscendC::HardEvent::MTE2_S>(SYNC_INPUT_V0BUF_FLAG);
+            int32_t validPad = sparseIdxUb.GetValue(0);
+            for (uint32_t p = static_cast<uint32_t>(s2LocalSize); p < cntAlign; ++p) {
+                sparseIdxUb.SetValue(p, validPad);
+            }
+            SetFlag<AscendC::HardEvent::S_V>(SYNC_INPUT_V0BUF_FLAG);
+            WaitFlag<AscendC::HardEvent::S_V>(SYNC_INPUT_V0BUF_FLAG);
         }
-        CopyInOriSparseKv(mte2Size, mte3Size, mergeMte3Idx, logicalIdx0, logicalIdx1, runInfo);
-        if ((mte2Size - mte3Size + 2 * constInfo.sparseBlockSize > 16) ||
-            s2GmOffsetArray + 2 * constInfo.sparseBlockSize >= s2LocalSize) {
-            CopyOutOriSparseMerge(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
-            mte3Size = mte2Size;
-            SetFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
-            mergeMte3Idx++;
-            needWaitMte3ToMte2 = true;
+
+        LocalTensor<int32_t> pageIdxUb = sparseIdxUb[256];
+        LocalTensor<int32_t> offsetUb = pageIdxUb[256];
+        LocalTensor<float> sparseFpUb = offsetUb[256].template ReinterpretCast<float>();
+        LocalTensor<float> reduceWork0 = sparseFpUb[256];
+        LocalTensor<float> reduceWork1 = reduceWork0[256];
+        LocalTensor<float> boundsUb = reduceWork1[256];
+
+        Cast(sparseFpUb, sparseIdxUb, RoundMode::CAST_NONE, cntAlign);
+        ShiftRight(pageIdxUb, sparseIdxUb, oriShiftRightNum_, cntAlign);
+        PipeBarrier<PIPE_V>();
+        ReduceMin(boundsUb, sparseFpUb, reduceWork0, cntAlign, false);
+        ReduceMax(boundsUb[8], sparseFpUb, reduceWork1, cntAlign, false);
+        SetFlag<AscendC::HardEvent::V_S>(SYNC_INPUT_V0BUF_FLAG);
+        ShiftLeft(offsetUb, pageIdxUb, oriShiftRightNum_, cntAlign);
+        PipeBarrier<PIPE_V>();
+        Sub(offsetUb, sparseIdxUb, offsetUb, cntAlign);
+        ShiftLeft(pageIdxUb, pageIdxUb, static_cast<int32_t>(2), cntAlign);
+        WaitFlag<AscendC::HardEvent::V_S>(SYNC_INPUT_V0BUF_FLAG);
+
+        if (likely(boundsUb.GetValue(0) >= 0.0f && boundsUb.GetValue(8) < static_cast<float>(v0CachedOriLen_))) {
+            PipeBarrier<PIPE_V>();
+            Gather(v0TokCacheUb_, v0CachedBtUb_, pageIdxUb.template ReinterpretCast<uint32_t>(), 0, cntAlign);
+            PipeBarrier<PIPE_V>();
+            ShiftLeft(v0TokCacheUb_, v0TokCacheUb_, oriShiftRightNum_, cntAlign);
+            PipeBarrier<PIPE_V>();
+            Add(v0TokCacheUb_, v0TokCacheUb_, offsetUb, cntAlign);
+            SetFlag<AscendC::HardEvent::V_S>(SYNC_INPUT_V0BUF_FLAG);
+            WaitFlag<AscendC::HardEvent::V_S>(SYNC_INPUT_V0BUF_FLAG);
+            vecReady = true;
         }
     }
-    // V1 may overwrite inputBuff1 only after V0's final MTE3 copy is complete.
-    PipeBarrier<PIPE_ALL>();
+
+    if (vecReady && constInfo.headDim == 512U && sizeof(KV_T) == 2U) {
+        const int64_t cmpGmBase =
+            static_cast<int64_t>(runInfo.cmpLoop % MERGE_CACHE_GM_BUF_NUM) * MERGE_WORKSPACE_ROW_NUM * 512 +
+            (s2GmStartOffset << 9);
+        DataCopyPadExtParams<KV_T> padParams{false, 0, 0, 0};
+        DataCopyExtParams pairParams;
+        pairParams.blockCount = 2;
+        pairParams.blockLen = 512U * sizeof(KV_T);
+        pairParams.dstStride = 0;
+
+        for (int64_t chunkStart = 0; chunkStart < s2LocalSize; chunkStart += 32) {
+            uint32_t slot = mergeMte3Idx & 1U;
+            WaitFlag<AscendC::HardEvent::MTE3_MTE2>(slot + SYNC_INPUT_BUF2_FLAG);
+            LocalTensor<KV_T> dstUb = kvMergUb_[slot * (INPUT1_BUFFER_OFFSET / sizeof(KV_T))];
+            int64_t chunkEnd = (chunkStart + 32 < s2LocalSize) ? (chunkStart + 32) : s2LocalSize;
+            int64_t pairEnd = chunkStart + ((chunkEnd - chunkStart) & ~1LL);
+            int64_t ubOff = 0;
+            for (int64_t i = chunkStart; i < pairEnd; i += 2) {
+                int32_t t0 = v0TokCacheUb_.GetValue(i);
+                int32_t t1 = v0TokCacheUb_.GetValue(i + 1);
+                int32_t lo = (t0 < t1) ? t0 : t1;
+                int32_t hi = (t0 < t1) ? t1 : t0;
+                uint32_t gap = static_cast<uint32_t>(hi - lo - 1);
+                if (likely(gap < 0x200000U)) {
+                    pairParams.srcStride = gap << 10;
+                    DataCopyPad(dstUb[ubOff], oriKvGm_[static_cast<int64_t>(lo) << 9], pairParams, padParams);
+                } else {
+                    DataCopy(dstUb[ubOff], oriKvGm_[static_cast<int64_t>(t0) << 9], 512U);
+                    DataCopy(dstUb[ubOff + 512], oriKvGm_[static_cast<int64_t>(t1) << 9], 512U);
+                }
+                ubOff += 1024;
+            }
+            if (unlikely(pairEnd < chunkEnd)) {
+                int32_t t0 = v0TokCacheUb_.GetValue(pairEnd);
+                DataCopy(dstUb[ubOff], oriKvGm_[static_cast<int64_t>(t0) << 9], 512U);
+            }
+            SetFlag<AscendC::HardEvent::MTE2_MTE3>(slot + SYNC_INPUT_BUF2_FLAG);
+            WaitFlag<AscendC::HardEvent::MTE2_MTE3>(slot + SYNC_INPUT_BUF2_FLAG);
+            DataCopy(kvMergeGm_[cmpGmBase + (chunkStart << 9)], dstUb,
+                     static_cast<uint32_t>((chunkEnd - chunkStart) << 9));
+            SetFlag<AscendC::HardEvent::MTE3_MTE2>(slot + SYNC_INPUT_BUF2_FLAG);
+            mergeMte3Idx++;
+        }
+    } else {
+        int64_t mte2Size = 0;
+        int64_t mte3Size = 0;
+        bool needWaitMte3ToMte2 = true;
+        LocalTensor<int32_t> sliceUb = v0ValidSizeBuff.Get<int32_t>();
+        LoadOriSparseIndicesGmToUb(runInfo.qTokenOffset, runInfo.n2IdxReal,
+                                   sparseColStart + static_cast<uint32_t>(s2GmStartOffset),
+                                   static_cast<int32_t>(s2LocalSize), sliceUb);
+        for (int64_t s2GmOffsetArray = 0; s2GmOffsetArray < s2LocalSize;
+             s2GmOffsetArray += 2 * constInfo.sparseBlockSize) {
+            if (needWaitMte3ToMte2) {
+                WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
+                needWaitMte3ToMte2 = false;
+            }
+            int32_t logicalIdx0 = sliceUb.GetValue(static_cast<uint32_t>(s2GmOffsetArray));
+            int32_t logicalIdx1 = -1;
+            if (s2GmOffsetArray + constInfo.sparseBlockSize < s2LocalSize) {
+                logicalIdx1 = sliceUb.GetValue(static_cast<uint32_t>(s2GmOffsetArray + constInfo.sparseBlockSize));
+            }
+            CopyInOriSparseKv(mte2Size, mte3Size, mergeMte3Idx, logicalIdx0, logicalIdx1, runInfo);
+            if ((mte2Size - mte3Size + 2 * constInfo.sparseBlockSize > 32) ||
+                s2GmOffsetArray + 2 * constInfo.sparseBlockSize >= s2LocalSize) {
+                CopyOutOriSparseMerge(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
+                mte3Size = mte2Size;
+                SetFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
+                mergeMte3Idx++;
+                needWaitMte3ToMte2 = true;
+            }
+        }
+    }
+
+    WaitFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_INPUT_BUF2_FLAG);
+    WaitFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_INPUT_BUF2_PONG_FLAG);
+    SetFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_INPUT_BUF2_FLAG);
+    SetFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_INPUT_BUF2_PONG_FLAG);
+    SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG);
+    SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_PONG_FLAG);
 }
 
 template <typename SMLAT>
@@ -577,9 +745,19 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::ElewiseCompute(const RunInfo &info
     uint32_t ubOffset = 0;
     if (info.isOriOnly) {
         if (constInfo.hasOriSparseIndices) {
-            int32_t oriLenLimit = actualSeqLengthsKVGm.GetValue(info.bIdx);
+            if (static_cast<int32_t>(info.bIdx) != elewiseLenBIdx_) {
+                elewiseLenVal_ = actualSeqLengthsKVGm.GetValue(info.bIdx);
+                elewiseLenBIdx_ = static_cast<int32_t>(info.bIdx);
+            }
+            int32_t oriLenLimit = elewiseLenVal_;
             uint32_t validCols = Min(info.actualSingleProcessSInnerSize, columnCount);
             uint32_t sparseColStart = info.s2Idx * constInfo.s2BaseSize;
+            uint64_t qSeqBase = 0;
+            if constexpr (LAYOUT_T == SMLA_LAYOUT::TND) {
+                qSeqBase = static_cast<uint64_t>(actualSeqLengthsQGm.GetValue(info.bIdx));
+            } else {
+                qSeqBase = static_cast<uint64_t>(info.bIdx) * constInfo.qSeqSize;
+            }
             for (uint32_t i = s1StartIdx; i <= s1EndIdx; i++) {
                 dealTempSize = constInfo.gSize - gStartIdx;
                 if (i == s1EndIdx) {
@@ -588,16 +766,20 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::ElewiseCompute(const RunInfo &info
                 if (dealTempSize == 0) {
                     continue;
                 }
-                uint64_t qTokenOffsetForS1 = 0;
-                if constexpr (LAYOUT_T == SMLA_LAYOUT::TND) {
-                    qTokenOffsetForS1 =
-                        static_cast<uint64_t>(actualSeqLengthsQGm.GetValue(info.bIdx)) + static_cast<uint64_t>(i);
+                uint64_t qTokenOffsetForS1 = qSeqBase + static_cast<uint64_t>(i);
+                bool sameTok = (qTokenOffsetForS1 == cachedOriSpQTok_ && info.n2IdxReal == cachedOriSpN2_);
+                int32_t rowLen;
+                if (likely(sameTok)) {
+                    rowLen = cachedOriSpRowLen_;
                 } else {
-                    qTokenOffsetForS1 =
-                        static_cast<uint64_t>(info.bIdx) * constInfo.qSeqSize + static_cast<uint64_t>(i);
+                    uint64_t topkLenOffset = qTokenOffsetForS1 * constInfo.kvHeadNum + info.n2IdxReal;
+                    rowLen = oriTopkLengthGm.GetValue(topkLenOffset);
+                    cachedOriSpQTok_ = qTokenOffsetForS1;
+                    cachedOriSpN2_ = info.n2IdxReal;
+                    cachedOriSpRowLen_ = rowLen;
+                    cachedOriSpColStart_ = 0xFFFFFFFFU;
+                    cachedOriSpAllValid_ = false;
                 }
-                uint64_t topkLenOffset = qTokenOffsetForS1 * constInfo.kvHeadNum + info.n2IdxReal;
-                int32_t rowLen = oriTopkLengthGm.GetValue(topkLenOffset);
                 if (rowLen <= 0) {
                     SetInfInBlk(mmResUb[ubOffset], dealTempSize, columnCount, 0, static_cast<int64_t>(columnCount - 1));
                     ubOffset += dealTempSize * columnCount;
@@ -611,14 +793,53 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::ElewiseCompute(const RunInfo &info
                     tailStart = static_cast<uint32_t>(rowLen) - sparseColStart;
                 }
                 if (colEnd > 0) {
-                    LocalTensor<int32_t> rowIndexUb = tmpBuff1.Get<int32_t>();
-                    LoadOriSparseIndicesGmToUb(qTokenOffsetForS1, info.n2IdxReal, sparseColStart,
-                                               static_cast<int32_t>(colEnd), rowIndexUb);
-                    for (uint32_t k = 0; k < colEnd; ++k) {
-                        int32_t logicalIdx = rowIndexUb.GetValue(k);
-                        if (logicalIdx < 0 || logicalIdx >= oriLenLimit) {
-                            SetInfInBlk(mmResUb[ubOffset], dealTempSize, columnCount, static_cast<int64_t>(k),
-                                        static_cast<int64_t>(k));
+                    bool cachedValid = (sameTok && sparseColStart == cachedOriSpColStart_ &&
+                                        colEnd == cachedOriSpColEnd_ && cachedOriSpAllValid_);
+                    if (unlikely(!cachedValid)) {
+                        LocalTensor<int32_t> rowIndexUb = tmpBuff1.Get<int32_t>();
+                        bool needScalarScan = true;
+                        if (colEnd <= 512U && (colEnd & 7U) == 0U &&
+                            sparseColStart + colEnd <= constInfo.oriSparseIndexWidth) {
+                            uint64_t gmOff = (qTokenOffsetForS1 * constInfo.kvHeadNum + info.n2IdxReal) *
+                                                 constInfo.oriSparseIndexWidth +
+                                             sparseColStart;
+                            DataCopyExtParams cp;
+                            cp.blockCount = 1;
+                            cp.blockLen = static_cast<uint32_t>(colEnd * sizeof(int32_t));
+                            cp.srcStride = 0;
+                            cp.dstStride = 0;
+                            DataCopyPadExtParams<int32_t> pp{false, 0, 0, 0};
+                            DataCopyPad(rowIndexUb, oriSparseIndicesGm[gmOff], cp, pp);
+                            SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_V0BUF_FLAG);
+                            WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_V0BUF_FLAG);
+                            LocalTensor<float> fpUb = rowIndexUb[512].template ReinterpretCast<float>();
+                            LocalTensor<float> rw0 = fpUb[512];
+                            LocalTensor<float> rw1 = rw0[512];
+                            LocalTensor<float> bnd = rw1[512];
+                            Cast(fpUb, rowIndexUb, RoundMode::CAST_NONE, colEnd);
+                            PipeBarrier<PIPE_V>();
+                            ReduceMin(bnd, fpUb, rw0, colEnd, false);
+                            ReduceMax(bnd[8], fpUb, rw1, colEnd, false);
+                            SetFlag<AscendC::HardEvent::V_S>(SYNC_INPUT_V0BUF_FLAG);
+                            WaitFlag<AscendC::HardEvent::V_S>(SYNC_INPUT_V0BUF_FLAG);
+                            if (likely(bnd.GetValue(0) >= 0.0f && bnd.GetValue(8) < static_cast<float>(oriLenLimit))) {
+                                needScalarScan = false;
+                                cachedOriSpColStart_ = sparseColStart;
+                                cachedOriSpColEnd_ = colEnd;
+                                cachedOriSpAllValid_ = true;
+                            }
+                        } else {
+                            LoadOriSparseIndicesGmToUb(qTokenOffsetForS1, info.n2IdxReal, sparseColStart,
+                                                       static_cast<int32_t>(colEnd), rowIndexUb);
+                        }
+                        if (unlikely(needScalarScan)) {
+                            for (uint32_t k = 0; k < colEnd; ++k) {
+                                int32_t logicalIdx = rowIndexUb.GetValue(k);
+                                if (logicalIdx < 0 || logicalIdx >= oriLenLimit) {
+                                    SetInfInBlk(mmResUb[ubOffset], dealTempSize, columnCount, static_cast<int64_t>(k),
+                                                static_cast<int64_t>(k));
+                                }
+                            }
                         }
                     }
                 }
@@ -893,9 +1114,15 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::ProcessVec1SingleBuf(const RunInfo
     uint32_t loopCount = (mSplitInfo.vecDealM + mSplitSize - 1) / mSplitSize;
     uint32_t tailSplitSize = mSplitInfo.vecDealM - (loopCount - 1) * mSplitSize;
 
-    uint32_t sinkHeadIdx =
-        (info.n2IdxReal * constInfo.gSize + mSplitInfo.nBufferStartM + mSplitInfo.vecStartM) % constInfo.qHeadNum;
-    SliceAndContactSinksValue(sinkHeadIdx, mSplitInfo.vecDealM);
+    if (info.isFirstSInnerLoop) {
+        uint32_t sinkHeadIdx =
+            (info.n2IdxReal * constInfo.gSize + mSplitInfo.nBufferStartM + mSplitInfo.vecStartM) % constInfo.qHeadNum;
+        if (unlikely(sinkHeadIdx != cachedSinkHeadIdx_ || mSplitInfo.vecDealM != cachedSinkDealM_)) {
+            SliceAndContactSinksValue(sinkHeadIdx, mSplitInfo.vecDealM);
+            cachedSinkHeadIdx_ = sinkHeadIdx;
+            cachedSinkDealM_ = mSplitInfo.vecDealM;
+        }
+    }
 
     for (uint32_t i = 0, dealSize = mSplitSize; i < loopCount; i++) {
         if (i == (loopCount - 1)) {
@@ -988,16 +1215,19 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::ProcessVec2Inner(const RunInfo &in
     if (mSplitSize > mDealSize) {
         mSplitSize = mDealSize;
     }
+    if (!info.isFirstSInnerLoop) {
+        SetFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_VEC2_GM_FLAG);
+        WaitFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_VEC2_GM_FLAG);
+    }
 
-    uint32_t loopCount = (mDealSize + mSplitSize - 1) / mSplitSize;
-    uint32_t tailSplitSize = mDealSize - (loopCount - 1) * mSplitSize;
-    for (uint32_t i = 0, dealSize = mSplitSize; i < loopCount; i++) {
-        if (i == (loopCount - 1)) {
+    uint32_t loopCount = (mDealSize + mSplitSize - 1U) / mSplitSize;
+    uint32_t tailSplitSize = mDealSize - (loopCount - 1U) * mSplitSize;
+    for (uint32_t i = 0U, dealSize = mSplitSize; i < loopCount; ++i) {
+        if (i == (loopCount - 1U)) {
             dealSize = tailSplitSize;
         }
         DealBmm2ResBaseBlock(info, mSplitInfo, i * mSplitSize + mStartRow, dealSize, constInfo.headDim,
                              constInfo.headDim);
-        pingpongFlag ^= 1; // pingpong 0 1切换
     }
 }
 
@@ -1035,6 +1265,11 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::Bmm2DataCopyOutTrans(const RunInfo
                                                                    uint32_t wsMStart, uint32_t dealRowCount,
                                                                    uint32_t columnCount, uint32_t actualColumnCount)
 {
+    if (likely(columnCount == actualColumnCount && ((actualColumnCount * sizeof(OUT_T)) % 32U == 0U))) {
+        DataCopy(attentionOutGm[info.attenOutOffset + static_cast<uint64_t>(wsMStart) * actualColumnCount],
+                 attenOutUb, dealRowCount * actualColumnCount);
+        return;
+    }
     DataCopyExtParams dataCopyParams;
     dataCopyParams.blockCount = dealRowCount;
     dataCopyParams.blockLen = actualColumnCount * sizeof(OUT_T);
@@ -1086,74 +1321,79 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::DealBmm2ResBaseBlock(const RunInfo
 {
     uint32_t vec2ComputeSize = dealRowCount * columnCount;
     uint32_t mStart = mSplitInfo.nBufferStartM + mSplitInfo.vecStartM + startRow;
-    uint64_t srcGmOffset = (info.loop % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + mStart * columnCount;
-    LocalTensor<MM2_OUT_T> tmpBmm2ResUb = inputBuff1.Get<MM2_OUT_T>();
-    tmpBmm2ResUb = tmpBmm2ResUb[pingpongFlag * INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T)];
-    WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-    DataCopy(tmpBmm2ResUb, mm2ResGm[srcGmOffset], vec2ComputeSize);
+    uint32_t inOutBaseOffset = mStart * columnCount;
+    uint32_t baseOffset = mSplitInfo.nBufferStartM / 2U + startRow;
+    uint32_t curLoopSlot = info.loop % constInfo.preLoadNum;
+    uint64_t srcGmOffset = static_cast<uint64_t>(curLoopSlot) * constInfo.bmm2ResUbSize + inOutBaseOffset;
 
+    LocalTensor<MM2_OUT_T> inBufBase = inputBuff1.Get<MM2_OUT_T>();
+    uint32_t slotCur = pingpongFlag;
+    uint32_t slotPre = pingpongFlag ^ 1U;
+    LocalTensor<T> curUb = inBufBase[slotCur * (INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T))];
+
+    if (info.isFirstSInnerLoop && !info.isLastS2Loop) {
+        uint32_t evt = SYNC_INPUT_BUF1_FLAG + slotCur;
+        WaitFlag<AscendC::HardEvent::V_MTE2>(evt);
+        DataCopy(curUb, mm2ResGm[srcGmOffset], vec2ComputeSize);
+        SetFlag<AscendC::HardEvent::MTE2_MTE3>(evt);
+        WaitFlag<AscendC::HardEvent::MTE2_MTE3>(evt);
+        DataCopy(vec2ResGm[srcGmOffset], curUb, vec2ComputeSize);
+        SetFlag<AscendC::HardEvent::MTE3_V>(evt);
+        WaitFlag<AscendC::HardEvent::MTE3_V>(evt);
+        SetFlag<AscendC::HardEvent::V_MTE2>(evt);
+        pingpongFlag = slotPre;
+        return;
+    }
+
+    WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + slotCur);
+    DataCopy(curUb, mm2ResGm[srcGmOffset], vec2ComputeSize);
+
+    LocalTensor<T> preUb = inBufBase[slotPre * (INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T))];
+    if (!info.isFirstSInnerLoop) {
+        uint64_t preGmOffset =
+            static_cast<uint64_t>((info.loop - 1U) % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
+        WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + slotPre);
+        DataCopy(preUb, vec2ResGm[preGmOffset], vec2ComputeSize);
+    }
     SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
+
+    LocalTensor<T> expUb = v0ValidSizeBuff.Get<T>()[256];
+    LocalTensor<T> tmpSumUb = v0ValidSizeBuff.Get<T>()[384];
+    uint32_t brcbRep = (dealRowCount + 7U) >> 3;
+    if (!info.isFirstSInnerLoop) {
+        Brcb(expUb, softmaxExpUb[curLoopSlot * (SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T)) + baseOffset], brcbRep, {1, 8});
+    }
+    if (info.isLastS2Loop) {
+        Brcb(tmpSumUb, softmaxSumUb[curLoopSlot * (SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T)) + baseOffset], brcbRep,
+             {1, 8});
+    }
     WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
 
-    LocalTensor<T> bmm2ResUb = tmpBuff1.Get<T>();
-    bmm2ResUb.SetSize(vec2ComputeSize);
-    DataCopy(bmm2ResUb, tmpBmm2ResUb, vec2ComputeSize);
-    SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-
-    uint32_t inOutBaseOffset = mStart * columnCount;
-    uint32_t baseOffset = mSplitInfo.nBufferStartM / 2 + startRow;
-
-    // 除第一个循环外，均需要更新中间计算结果
     if (!info.isFirstSInnerLoop) {
-        event_t eventIdMte2WaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
-        SetFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
-        WaitFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
-
-        LocalTensor<MM2_OUT_T> bmm2ResPreUb = inputBuff2.Get<MM2_OUT_T>();
-        WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF2_FLAG);
-
-        uint64_t vec2ResGmOffset = ((info.loop - 1) % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
-        DataCopy(bmm2ResPreUb, vec2ResGm[vec2ResGmOffset], vec2ComputeSize);
-
-        SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF2_FLAG);
-        WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF2_FLAG);
-
-        uint32_t idx = info.loop % (constInfo.preLoadNum);
-        LocalTensor<T> expUb = v0ValidSizeBuff.Get<T>()[384]; // sumUb用临时内存 16 * 32B  = 512B
-        Brcb(expUb, softmaxExpUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset], (dealRowCount + 7) / 8,
-             {1, 8});
         PipeBarrier<PIPE_V>();
-
-        RowMuls(bmm2ResPreUb, bmm2ResPreUb, expUb, dealRowCount, columnCount, actualColumnCount);
-        AscendC::PipeBarrier<PIPE_V>();
-        Add(bmm2ResUb, bmm2ResUb, bmm2ResPreUb, vec2ComputeSize);
-        AscendC::PipeBarrier<PIPE_V>();
-
-        SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF2_FLAG);
+        RowMuls(preUb, preUb, expUb, dealRowCount, columnCount, actualColumnCount);
+        PipeBarrier<PIPE_V>();
+        Add(curUb, curUb, preUb, vec2ComputeSize);
+        SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + slotPre);
     }
 
-    // 最后一次输出计算结果，否则将中间结果暂存至workspace
     if (info.isLastS2Loop) {
-        uint32_t idx = info.loop % (constInfo.preLoadNum);
-        LocalTensor<T> tmpSumUb = v0ValidSizeBuff.Get<T>()[384]; // sumUb用临时内存 16 * 32B  = 512B
-        Brcb(tmpSumUb, softmaxSumUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset], (dealRowCount + 7) / 8,
-             {1, 8});
         PipeBarrier<PIPE_V>();
-        RowDivs(bmm2ResUb, bmm2ResUb, tmpSumUb, dealRowCount, columnCount, actualColumnCount);
+        RowDivs(curUb, curUb, tmpSumUb, dealRowCount, columnCount, actualColumnCount);
         PipeBarrier<PIPE_V>();
-        Bmm2ResCopyOut(info, bmm2ResUb, mStart, dealRowCount, columnCount, actualColumnCount);
+        Bmm2ResCopyOut(info, curUb, mStart, dealRowCount, columnCount, actualColumnCount);
+        SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + slotCur);
     } else {
-        LocalTensor<T> outUb = outputBuff1.Get<T>();
-        WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-        DataCopy(outUb, bmm2ResUb, dealRowCount * columnCount);
-        SetFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-        WaitFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-        uint64_t vec2ResGmOffset = (info.loop % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
-        DataCopy(vec2ResGm[vec2ResGmOffset], outUb, vec2ComputeSize);
-        SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
+        uint32_t evt = SYNC_INPUT_BUF1_FLAG + slotCur;
+        SetFlag<AscendC::HardEvent::V_MTE3>(evt);
+        WaitFlag<AscendC::HardEvent::V_MTE3>(evt);
+        DataCopy(vec2ResGm[srcGmOffset], curUb, vec2ComputeSize);
+        SetFlag<AscendC::HardEvent::MTE3_V>(evt);
+        WaitFlag<AscendC::HardEvent::MTE3_V>(evt);
+        SetFlag<AscendC::HardEvent::V_MTE2>(evt);
     }
+    pingpongFlag = slotPre;
 }
-
 template <typename SMLAT>
 __aicore__ inline void SWAVectorBlock<SMLAT>::RowDivs(LocalTensor<float> dstUb, LocalTensor<float> src0Ub,
                                                       LocalTensor<float> src1Ub, uint32_t dealRowCount,
