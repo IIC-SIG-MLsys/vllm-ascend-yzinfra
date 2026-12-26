@@ -22,12 +22,12 @@
 #include "cpu_context.h"
 #include "cpu_kernel.h"
 #include "cpu_tensor.h"
-#include "../../sparse_flash_mla_vllm/op_kernel/sparse_flash_mla_vllm_kernel_metadata.h"
-#include "../../common/op_kernel/aicpu_common.h"
+#include "sparse_flash_mla_vllm_kernel_metadata.h"
+#include "aicpu_common.h"
 
 namespace aicpu {
 constexpr int64_t FA_TOLERANCE_RATIO = 2;
-constexpr uint32_t COST_WEIGHT_M = 6U;
+constexpr uint32_t COST_WEIGHT_M = 25U; // Tuned for A3 fixed per-token overhead (+10% cold-causal prefill)
 constexpr uint32_t COST_WEIGHT_S2 = 10U;
 constexpr uint32_t BATCH_CONSISTENCY_MAX_REDUCTION_PARTS = 32U;
 constexpr bool ORI_KV = false;
@@ -177,19 +177,6 @@ struct SplitContext {
     {}
 };
 
-// 分核功能模块内部使用：记录batch相关的临时信息
-struct BatchCache {
-    uint32_t bIdx{0U};
-    uint32_t s1Size{0U};
-    uint32_t oriS2Size{0U};
-    uint64_t cmpRevertS2Size{0U};
-    int64_t oriPreTokenLeftUp{0};
-    int64_t oriNextTokenLeftUp{0};
-    int64_t cmpPreTokenLeftUp{0};
-    int64_t cmpNextTokenLeftUp{0};
-    BlockCost<int64_t> typeCost{};
-};
-
 // 分核功能模块内部使用：记录当前行（S1G）的临时信息
 struct S1GCache {
     uint32_t bIdx{0U};
@@ -217,6 +204,23 @@ struct S1GCache {
     uint32_t actOriS2Size{0U};
     uint32_t actCmpS2Size{0U};
     uint32_t reductionBlockSize{0U};
+};
+
+// 分核功能模块内部使用：记录batch相关的临时信息
+struct BatchCache {
+    uint32_t bIdx{0U};
+    uint32_t s1Size{0U};
+    uint32_t oriS2Size{0U};
+    uint64_t cmpRevertS2Size{0U};
+    int64_t oriPreTokenLeftUp{0};
+    int64_t oriNextTokenLeftUp{0};
+    int64_t cmpPreTokenLeftUp{0};
+    int64_t cmpNextTokenLeftUp{0};
+    BlockCost<int64_t> typeCost{};
+    bool hasUniformTail{false};
+    uint32_t uniformStartG{0U};
+    uint32_t uniformEndG{0U};
+    S1GCache uniformS1GCache{};
 };
 
 // 分核功能模块内部使用：记录分配过程中，当前核的负载信息
@@ -287,6 +291,7 @@ private:
 
     // cache calculation
     void CalcBatchCache(uint32_t bIdx, const SplitContext &splitContext, BatchCache &batchCache);
+    void CalcUniformRegion(const SplitContext &splitContext, BatchCache &batchCache);
     void CalcOriBlockRange(const Range<int64_t> &oriS2TokenRange, const BatchCache &batchCache, S1GCache &s1GCache);
     void CalcCmpBlockRange(const Range<int64_t> &cmpS2TokenRange, const BatchCache &batchCache, S1GCache &s1GCache);
     void CalcOriS1GCache(S1GCache &s1GCache, const SplitInfo &splitInfo);

@@ -829,6 +829,71 @@ void SparseFlashMlaMetadataVllmCpuKernel::CalcBatchCache(uint32_t bIdx, const Sp
         batchCache.cmpPreTokenLeftUp = CalcCmpPreTokenLeftUp(batchCache.s1Size, batchCache.cmpRevertS2Size);
         batchCache.cmpNextTokenLeftUp = CalcCmpNextTokenLeftUp(batchCache.s1Size, batchCache.cmpRevertS2Size);
     }
+    CalcUniformRegion(splitContext, batchCache);
+}
+
+void SparseFlashMlaMetadataVllmCpuKernel::CalcUniformRegion(const SplitContext &splitContext, BatchCache &batchCache)
+{
+    batchCache.hasUniformTail = false;
+    batchCache.uniformStartG = 0U;
+    batchCache.uniformEndG = 0U;
+    if (isBatchConsistency_ || !isS1G_ || isSparseOriKv_ || hasOriTopkLength_ || supportFd_ ||
+        groupSize_ == 0U || mBaseSize_ == 0U || (mBaseSize_ % groupSize_) != 0U) {
+        return;
+    }
+    if (cmpTopK_ != 0 && cmpMaskMode_ == static_cast<int32_t>(SparseMode::DEFAULT_MASK) &&
+        cmpTopkLength_ != nullptr && cmpTopkLength_->GetData() != nullptr) {
+        return;
+    }
+    const SplitInfo &splitInfo = splitContext.splitInfo;
+    uint32_t s1GBase = splitInfo.s1GBaseNum[batchCache.bIdx];
+    uint32_t s1GTail = splitInfo.s1GTailSize[batchCache.bIdx];
+    uint32_t fullRows = (s1GTail == 0U) ? s1GBase : (s1GBase > 0U ? s1GBase - 1U : 0U);
+    if (fullRows < 2U || batchCache.s1Size == 0U) {
+        return;
+    }
+    uint32_t mTokens = mBaseSize_ / groupSize_;
+    int64_t reqS1First = 0;
+
+    if (hasOriKv_) {
+        if (batchCache.oriS2Size == 0U || oriAttentionMode_ == NO_MASK) {
+            // Constant across all full rows
+        } else if (static_cast<SparseMode>(oriMaskMode_) == SparseMode::BAND &&
+                   oriWinLeft_ >= 0 && oriWinRight_ == 0) {
+            if (batchCache.oriPreTokenLeftUp > reqS1First) {
+                reqS1First = batchCache.oriPreTokenLeftUp;
+            }
+        } else {
+            return;
+        }
+    }
+    if (hasCmpKv_) {
+        if (batchCache.cmpRevertS2Size == 0U || cmpAttentionMode_ == NO_MASK) {
+            // Constant across all full rows
+        } else if (static_cast<SparseMode>(cmpMaskMode_) == SparseMode::RIGHT_DOWN_CAUSAL &&
+                   isSparseCmpKv_ && cmpTopK_ > 0 && cmpRatio_ > 0) {
+            int64_t need = static_cast<int64_t>(cmpTopK_) * static_cast<int64_t>(cmpRatio_) -
+                           static_cast<int64_t>(mTokens) +
+                           static_cast<int64_t>(batchCache.s1Size) -
+                           static_cast<int64_t>(batchCache.cmpRevertS2Size);
+            if (need > reqS1First) {
+                reqS1First = need;
+            }
+        } else {
+            return;
+        }
+    }
+
+    uint32_t startG = (reqS1First <= 0) ? 0U :
+                      static_cast<uint32_t>((reqS1First + static_cast<int64_t>(mTokens) - 1) /
+                                            static_cast<int64_t>(mTokens));
+    if (startG >= fullRows) {
+        return;
+    }
+    CalcS1GCache(startG, splitContext, batchCache, batchCache.uniformS1GCache);
+    batchCache.uniformStartG = startG;
+    batchCache.uniformEndG = fullRows;
+    batchCache.hasUniformTail = true;
 }
 
 void SparseFlashMlaMetadataVllmCpuKernel::CalcOriS1GCache(S1GCache &s1GCache, const SplitInfo &splitInfo)
@@ -1091,17 +1156,43 @@ void SparseFlashMlaMetadataVllmCpuKernel::CalcBatchCost(uint32_t bIdx, const Spl
     BatchCache bCache;
     S1GCache s1GCache;
     CalcBatchCache(bIdx, splitContext, bCache);
-    for (uint32_t s1GIdx = 0; s1GIdx < splitInfo.s1GBaseNum[bIdx]; s1GIdx++) {
+    uint32_t totalRows = splitInfo.s1GBaseNum[bIdx];
+    uint32_t prefixEnd = bCache.hasUniformTail ? bCache.uniformStartG : totalRows;
+    for (uint32_t s1GIdx = 0; s1GIdx < prefixEnd; s1GIdx++) {
         CalcS1GCache(s1GIdx, splitContext, bCache, s1GCache);
         costInfo.bN2CostOfEachBatch[bIdx] += s1GCache.s1GCost;
         costInfo.bN2BlockOfEachBatch[bIdx] += s1GCache.s1GBlock;
         costInfo.bN2S2LoopOfEachBatch[bIdx] += s1GCache.s2Loop;
-        // 更新最大S1G行开销
         if (s1GCache.s1GCost > costInfo.maxS1GCost) {
             costInfo.maxS1GCost = s1GCache.s1GCost;
         }
         if (s1GCache.s1GBlock > 0) {
             costInfo.bN2LastBlockCostOfEachBatch[bIdx] = s1GCache.s1GLastBlockCost;
+        }
+    }
+    if (bCache.hasUniformTail) {
+        const S1GCache &u = bCache.uniformS1GCache;
+        uint32_t uCnt = bCache.uniformEndG - bCache.uniformStartG;
+        costInfo.bN2CostOfEachBatch[bIdx] += u.s1GCost * static_cast<int64_t>(uCnt);
+        costInfo.bN2BlockOfEachBatch[bIdx] += u.s1GBlock * uCnt;
+        costInfo.bN2S2LoopOfEachBatch[bIdx] += u.s2Loop * uCnt;
+        if (u.s1GCost > costInfo.maxS1GCost) {
+            costInfo.maxS1GCost = u.s1GCost;
+        }
+        if (u.s1GBlock > 0U) {
+            costInfo.bN2LastBlockCostOfEachBatch[bIdx] = u.s1GLastBlockCost;
+        }
+        for (uint32_t s1GIdx = bCache.uniformEndG; s1GIdx < totalRows; s1GIdx++) {
+            CalcS1GCache(s1GIdx, splitContext, bCache, s1GCache);
+            costInfo.bN2CostOfEachBatch[bIdx] += s1GCache.s1GCost;
+            costInfo.bN2BlockOfEachBatch[bIdx] += s1GCache.s1GBlock;
+            costInfo.bN2S2LoopOfEachBatch[bIdx] += s1GCache.s2Loop;
+            if (s1GCache.s1GCost > costInfo.maxS1GCost) {
+                costInfo.maxS1GCost = s1GCache.s1GCost;
+            }
+            if (s1GCache.s1GBlock > 0) {
+                costInfo.bN2LastBlockCostOfEachBatch[bIdx] = s1GCache.s1GLastBlockCost;
+            }
         }
     }
 }
@@ -1218,9 +1309,38 @@ void SparseFlashMlaMetadataVllmCpuKernel::AssignByRow(const SplitContext &splitC
         return;
     }
 
+    const BatchCache &bc = assignContext.batchCache;
     while (IsWithinTolerance(assignContext.coreCache.costLimit,
                              assignContext.s1GCache.s1GLastBlockCost / FA_TOLERANCE_RATIO,
                              assignContext.coreCache.cost + assignContext.s1GCache.s1GCost)) {
+        // O(1) bulk jump inside uniform region [uniformStartG, uniformEndG - 1)
+        if (bc.hasUniformTail && assignContext.curS1GIdx >= bc.uniformStartG &&
+            assignContext.curS1GIdx + 1U < bc.uniformEndG &&
+            bc.uniformS1GCache.s1GBlock > 0U && bc.uniformS1GCache.s1GCost > 0) {
+            int64_t rowCost = bc.uniformS1GCache.s1GCost;
+            int64_t tol = bc.uniformS1GCache.s1GLastBlockCost / FA_TOLERANCE_RATIO;
+            int64_t budget = assignContext.coreCache.costLimit + tol - assignContext.coreCache.cost;
+            uint32_t maxSteps = (bc.uniformEndG - 1U) - assignContext.curS1GIdx;
+            uint32_t steps = (budget >= rowCost) ?
+                static_cast<uint32_t>(std::min<int64_t>(budget / rowCost, static_cast<int64_t>(maxSteps))) : 0U;
+            if (steps > 1U) {
+                int64_t deltaCost = rowCost * static_cast<int64_t>(steps);
+                uint32_t deltaBlock = bc.uniformS1GCache.s1GBlock * steps;
+                uint32_t deltaS2Loop = bc.uniformS1GCache.s2Loop * steps;
+                assignContext.coreCache.cost += deltaCost;
+                assignContext.coreCache.block += deltaBlock;
+                assignContext.coreCache.s2Loop += deltaS2Loop;
+                assignContext.bN2Cost = assignContext.bN2Cost > deltaCost ? assignContext.bN2Cost - deltaCost : 0;
+                assignContext.bN2Block = assignContext.bN2Block > deltaBlock ? assignContext.bN2Block - deltaBlock : 0U;
+                assignContext.bN2S2Loop =
+                    assignContext.bN2S2Loop > deltaS2Loop ? assignContext.bN2S2Loop - deltaS2Loop : 0U;
+                assignContext.curS1GIdx += steps;
+                assignContext.s1GCache = bc.uniformS1GCache;
+                assignContext.s1GCache.s1GIdx = assignContext.curS1GIdx;
+                assignContext.curS2Idx = assignContext.s1GCache.s2Start;
+                continue;
+            }
+        }
         assignContext.coreCache.cost += assignContext.s1GCache.s1GCost;
         assignContext.coreCache.block += assignContext.s1GCache.s1GBlock;
         assignContext.coreCache.s2Loop += assignContext.s1GCache.s2Loop;
@@ -1237,7 +1357,13 @@ void SparseFlashMlaMetadataVllmCpuKernel::AssignByRow(const SplitContext &splitC
         // 计算新一行的信息
         do {
             assignContext.curS1GIdx++;
-            CalcS1GCache(assignContext.curS1GIdx, splitContext, assignContext.batchCache, assignContext.s1GCache);
+            if (bc.hasUniformTail && assignContext.curS1GIdx >= bc.uniformStartG &&
+                assignContext.curS1GIdx < bc.uniformEndG) {
+                assignContext.s1GCache = bc.uniformS1GCache;
+                assignContext.s1GCache.s1GIdx = assignContext.curS1GIdx;
+            } else {
+                CalcS1GCache(assignContext.curS1GIdx, splitContext, assignContext.batchCache, assignContext.s1GCache);
+            }
         } while (assignContext.s1GCache.s1GBlock == 0);
         assignContext.curS2Idx = assignContext.s1GCache.s2Start;
     }
