@@ -41,7 +41,10 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
-from vllm_ascend.compilation.static_kernel import prepare_static_kernels
+from vllm_ascend.compilation.static_kernel import (
+    prepare_static_kernels,
+    prepare_static_kernels_batch,
+)
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
@@ -71,13 +74,54 @@ class AscendGraphManagerMixin:
     vllm_config: VllmConfig
     breakable_cg_runner: BreakableACLGraphWrapper | None
 
+    def _prepare_static_kernels_for_capture(self, create_forward_fn: Callable[[Any], Callable[[CUDAGraphMode], None]]) -> None:
+        config = get_ascend_config().ascend_compilation_config
+        if not config.enable_static_kernel or config.enable_npugraph_ex:
+            self._static_kernels_batched = False
+            return
+
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            from vllm_ascend.hisparse.backend import ensure_hisparse_prefetch_streams
+
+            ensure_hisparse_prefetch_streams(self.vllm_config.compilation_config.static_forward_context)
+
+        all_descs = []
+        for mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL):
+            descs = self._capture_descs.get(mode)
+            if not descs:
+                continue
+            if mode == CUDAGraphMode.FULL and getattr(self, "_max_full_descs_to_capture", None) is not None:
+                descs = descs[: self._max_full_descs_to_capture]
+            all_descs.extend(descs)
+        if not all_descs:
+            self._static_kernels_batched = False
+            return
+
+        # Run one eager warmup on the widest descriptor first so persistent output/state buffers
+        # are allocated in the permanent allocator pool before temporary dry-run capture graphs.
+        first_fn = create_forward_fn(all_descs[0])
+        first_fn(CUDAGraphMode.NONE)
+        torch.npu.synchronize()
+
+        def collect_all(capture_one: Callable[[Callable[[], None]], None]) -> None:
+            for desc in all_descs:
+                fwd = create_forward_fn(desc)
+                capture_one(lambda fn=fwd: fn(CUDAGraphMode.NONE))
+
+        logger.info(
+            "Batching static kernel dump & compilation across %d capture descriptors (super_kernel=%s).",
+            len(all_descs),
+            config.enable_super_kernel,
+        )
+        self._static_kernels_batched = prepare_static_kernels_batch(collect_all, config)
+
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
         if self.vllm_config.attention_config.hisparse_config is not None:
             from vllm_ascend.hisparse.backend import ensure_hisparse_prefetch_streams
 
             ensure_hisparse_prefetch_streams(self.vllm_config.compilation_config.static_forward_context)
         config = get_ascend_config().ascend_compilation_config
-        if not config.enable_static_kernel or config.enable_npugraph_ex:
+        if getattr(self, "_static_kernels_batched", False) or not config.enable_static_kernel or config.enable_npugraph_ex:
             forward_fn(CUDAGraphMode.NONE)
             return
 
