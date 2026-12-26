@@ -242,11 +242,18 @@ def test_row_shard_uploads_npu_metadata_in_one_non_blocking_copy():
             patch.object(torch.Tensor, "to", transfer_metadata),
         ):
             actual = builder._build_indexer_row_shard(common, graph_capture=False)
+            transfers_after_first = list(transfers)
+            actual_second = builder._build_indexer_row_shard(common, graph_capture=False)
 
-    assert expected is not None and actual is not None
-    assert transfers == [("pin", (4, expected.cum_query_lens.numel())), ("upload", {"non_blocking": True})]
+    assert expected is not None and actual is not None and actual_second is not None
+    # First call initializes the 8-slot pinned host ring once and uploads in one non_blocking copy.
+    assert [t for t in transfers_after_first if t[0] == "upload"] == [("upload", {"non_blocking": True})]
+    assert len([t for t in transfers_after_first if t[0] == "pin"]) == 8
+    # Second call reuses the pinned ring with zero extra pin_memory allocations and one upload.
+    assert transfers[len(transfers_after_first) :] == [("upload", {"non_blocking": True})]
     for field in ("cum_query_lens", "seq_lens", "pool_tail", "block_table"):
         torch.testing.assert_close(getattr(actual, field), getattr(expected, field))
+        torch.testing.assert_close(getattr(actual_second, field), getattr(expected, field))
 
 
 def test_exchange_pads_slices_and_restores_global_row_order():
