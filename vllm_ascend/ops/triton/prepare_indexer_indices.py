@@ -17,8 +17,6 @@ from vllm.triton_utils import tl, triton
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
-_FUSED_LENGTHS_MAX_ELEMENTS = 1024 * 512
-
 
 @triton.jit(do_not_specialize=["num_rows", "blocks_per_core"])
 def _prepare_indexer_indices_kernel(
@@ -36,32 +34,69 @@ def _prepare_indexer_indices_kernel(
     SORT_KEY_SHIFT: tl.constexpr,
     NEGATIVE_KEY_BASE: tl.constexpr,
     WRITE_LENGTHS: tl.constexpr,
+    POS_IS_I64: tl.constexpr,
 ):
     first_block = tl.program_id(0) * blocks_per_core
     last_block = tl.minimum(first_block + blocks_per_core, tl.cdiv(num_rows, BLOCK_ROWS))
     columns = tl.arange(0, BLOCK_COLS)
     for block in range(first_block, last_block):
         rows = block * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+        row_mask = rows < num_rows
         offsets = rows[:, None] * TOPK + columns[None, :]
-        mask = (rows[:, None] < num_rows) & (columns[None, :] < TOPK)
-        selected = tl.load(selected_ptr + offsets, mask, other=SENTINEL)
-        positions = tl.load(positions_ptr + rows, rows < num_rows, other=-1)
-        visible = (positions + 1) // COMPRESS_RATIO
-        valid = (selected >= 0) & (selected < visible[:, None])
-        selected = tl.where(valid, selected, SENTINEL)
-        # Use native FP32 sort even when the INT32 implementation is absent.
-        # Encode ordered, normal FP32 bit patterns without numeric conversion:
-        # [0, 2**24) uses negative keys; larger indices use positive keys.
-        key_bits = tl.where(selected < 2 * SORT_KEY_SHIFT, NEGATIVE_KEY_BASE - selected, selected - SORT_KEY_SHIFT)
+        mask = row_mask[:, None] & (columns[None, :] < TOPK)
+        selected = tl.load(selected_ptr + offsets, mask, other=-1)
+        positions = tl.load(positions_ptr + rows, row_mask, other=-1)
+        if COMPRESS_RATIO == 2:
+            visible_raw = (positions + 1) >> 1
+        else:
+            visible_raw = positions + 1
+
+        max_vis = tl.max(visible_raw, axis=0)
+        fast_range = max_vis <= 0x7EFFFFFF
+        if fast_range:
+            # Narrow 1D visible to int32 before 2D broadcast to avoid int64
+            # scalarization on dav_c220, and use single-add FP32 key encoding:
+            # valid [0, 0x7EFFFFFE] -> [0x00800000, 0x7F7FFFFE] (normal FP32),
+            # invalid -> 0x7F7FFFFF (+FLT_MAX).
+            if POS_IS_I64:
+                vis_i32 = tl.maximum(visible_raw, 0).to(tl.int32)
+            else:
+                vis_i32 = tl.maximum(visible_raw, 0)
+            valid = (selected >= 0) & (selected < vis_i32[:, None])
+            if WRITE_LENGTHS:
+                # TOPK <= 2048 << 2^24, so FP32 vcadd reduction is bit-exact.
+                valid_lengths = tl.sum(valid.to(tl.float32), axis=1).to(tl.int32)
+                tl.store(lengths_ptr + rows, valid_lengths, row_mask)
+            key_bits = tl.where(valid, selected + SORT_KEY_SHIFT, 0x7F7FFFFF)
+        else:
+            if POS_IS_I64:
+                vis_gt_sentinel = visible_raw > SENTINEL
+                vis_clamped = tl.minimum(tl.maximum(visible_raw, 0), SENTINEL).to(tl.int32)
+                valid = (selected >= 0) & ((selected < vis_clamped[:, None]) | vis_gt_sentinel[:, None])
+            else:
+                valid = (selected >= 0) & (selected < visible_raw[:, None])
+            if WRITE_LENGTHS:
+                valid_lengths = tl.sum(valid.to(tl.float32), axis=1).to(tl.int32)
+                tl.store(lengths_ptr + rows, valid_lengths, row_mask)
+            selected_c = tl.where(valid, selected, SENTINEL)
+            # Full int32 range [0, 2^31-1]: [0, 2^24) uses negative normal FP32,
+            # larger indices use positive normal FP32 without numeric conversion.
+            key_bits = tl.where(
+                selected_c < 2 * SORT_KEY_SHIFT,
+                NEGATIVE_KEY_BASE - selected_c,
+                selected_c - SORT_KEY_SHIFT,
+            )
+
         sort_keys = key_bits.to(tl.float32, bitcast=True)
         sort_keys = tl.extra.cann.extension.sort(sort_keys, dim=1, descending=False)
         key_bits = sort_keys.to(tl.int32, bitcast=True)
-        selected = tl.where(key_bits < 0, NEGATIVE_KEY_BASE - key_bits, key_bits + SORT_KEY_SHIFT)
-        selected = tl.where(selected == SENTINEL, -1, selected)
-        tl.store(output_ptr + offsets, selected, mask)
-        if WRITE_LENGTHS:
-            valid_lengths = tl.sum(valid.to(tl.int32), axis=1)
-            tl.store(lengths_ptr + rows, valid_lengths, rows < num_rows)
+
+        if fast_range:
+            out_vals = tl.where(key_bits == 0x7F7FFFFF, -1, key_bits - SORT_KEY_SHIFT)
+        else:
+            out_vals = tl.where(key_bits < 0, NEGATIVE_KEY_BASE - key_bits, key_bits + SORT_KEY_SHIFT)
+            out_vals = tl.where(out_vals == SENTINEL, -1, out_vals)
+        tl.store(output_ptr + offsets, out_vals, mask)
 
 
 def _indexer_max_block_rows(block_cols: int) -> int:
@@ -170,6 +205,7 @@ class PrepareIndexerIndicesKernel(AscendTritonJitKernel["PrepareIndexerIndicesKe
             SORT_KEY_SHIFT=1 << 23,
             NEGATIVE_KEY_BASE=0x81800000 - (1 << 32),
             WRITE_LENGTHS=compile_key.write_lengths,
+            POS_IS_I64=(compile_key.positions_dtype == torch.int64),
             grid_size=1,
         )
 
@@ -191,6 +227,7 @@ class PrepareIndexerIndicesKernel(AscendTritonJitKernel["PrepareIndexerIndicesKe
         SORT_KEY_SHIFT: int,
         NEGATIVE_KEY_BASE: int,
         WRITE_LENGTHS: bool,
+        POS_IS_I64: bool,
         grid_size: int,
     ) -> LaunchSpec:
         return (grid_size,), dict(
@@ -261,8 +298,7 @@ def prepare_indexer_indices(
 
     num_cores = get_vectorcore_num()
     block_cols = triton.next_power_of_2(topk)
-    reduction_cols = max(block_cols, 32)
-    write_lengths = lengths_output is not None and num_rows * reduction_cols <= _FUSED_LENGTHS_MAX_ELEMENTS
+    write_lengths = lengths_output is not None
     if write_lengths:
         block_cols = max(block_cols, 32)
     # Budget 128 KiB for INT32 sort data and scratch (eight buffers).
@@ -289,14 +325,7 @@ def prepare_indexer_indices(
         SORT_KEY_SHIFT=1 << 23,
         NEGATIVE_KEY_BASE=0x81800000 - (1 << 32),
         WRITE_LENGTHS=write_lengths,
+        POS_IS_I64=(positions.dtype == torch.int64),
         grid_size=grid,
     )
-    if lengths_output is not None and not write_lengths:
-        torch.sum(
-            output >= 0,
-            dim=-1,
-            keepdim=True,
-            dtype=torch.int32,
-            out=lengths_output,
-        )
     return output
