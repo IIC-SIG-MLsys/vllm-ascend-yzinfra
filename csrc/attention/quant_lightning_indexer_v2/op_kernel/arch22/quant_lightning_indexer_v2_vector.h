@@ -154,6 +154,7 @@ __aicore__ inline void SortAll(LocalTensor<float> &src, LocalTensor<float> &tmp,
                 params.validBit = 0b1111;
             }
             AscendC::MrgSort<float>(dstTensor, srcList, params);
+            AscendC::PipeBarrier<PIPE_V>();
             i += 1;
             break;
         } else {
@@ -166,15 +167,75 @@ __aicore__ inline void SortAll(LocalTensor<float> &src, LocalTensor<float> &tmp,
         AscendC::PipeBarrier<PIPE_V>();
     }
     if (i % CONST_TWO == 0) {
-        // 纯 V 回拷（bit-exact）：UB->UB DataCopy 走 MTE 管道，PipeBarrier<PIPE_V> 不构成
-        // fence，后续读 src 的向量指令可能读到 stale 数据（同 MergeSortVecCopy 的教训）。
         LocalTensor<int32_t> dstI = src.template ReinterpretCast<int32_t>();
         LocalTensor<int32_t> srcI = tmp.template ReinterpretCast<int32_t>();
-        for (int32_t off = 0; off < static_cast<int32_t>(logitsNum * VALUE_AND_INDEX_NUM); off += 64) {
-            AscendC::Adds(dstI[off], srcI[off], 0, 64);
+        const int32_t totalElems = static_cast<int32_t>(logitsNum * VALUE_AND_INDEX_NUM);
+        int32_t off = 0;
+        while (off < totalElems) {
+            uint64_t mask = 0;
+            uint8_t repeatTimes = 0;
+            VecRepeatPlan(totalElems - off, mask, repeatTimes);
+            AscendC::Adds(dstI[off], srcI[off], 0, mask, repeatTimes, B32RepeatParams());
+            off += static_cast<int32_t>(repeatTimes) * B32_VEC_ELM_NUM;
         }
+        AscendC::ResetMask();
         AscendC::PipeBarrier<PIPE_V>();
     }
+}
+
+// Opt-6: 2048 元素仅需 Top-512 时的快速 4 路归并（末轮 ifExhaustedSuspension=true，零回拷）。
+__aicore__ inline void SortTop512Of2048(LocalTensor<float> &src, LocalTensor<float> &tmp)
+{
+    AscendC::Sort32(tmp, src, src[2048].ReinterpretCast<uint32_t>(), 64);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::MrgSort4Info p1;
+    p1.elementLengths[0] = 32;
+    p1.elementLengths[1] = 32;
+    p1.elementLengths[2] = 32;
+    p1.elementLengths[3] = 32;
+    p1.ifExhaustedSuspension = false;
+    p1.validBit = 0b1111;
+    p1.repeatTimes = 16;
+    AscendC::MrgSortSrcList<float> s1;
+    s1.src1 = tmp[0];
+    s1.src2 = tmp[64];
+    s1.src3 = tmp[128];
+    s1.src4 = tmp[192];
+    AscendC::MrgSort<float>(src, s1, p1);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::MrgSort4Info p2;
+    p2.elementLengths[0] = 128;
+    p2.elementLengths[1] = 128;
+    p2.elementLengths[2] = 128;
+    p2.elementLengths[3] = 128;
+    p2.ifExhaustedSuspension = false;
+    p2.validBit = 0b1111;
+    p2.repeatTimes = 4;
+    AscendC::MrgSortSrcList<float> s2;
+    s2.src1 = src[0];
+    s2.src2 = src[256];
+    s2.src3 = src[512];
+    s2.src4 = src[768];
+    AscendC::MrgSort<float>(tmp, s2, p2);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::MrgSort4Info p3;
+    p3.elementLengths[0] = 512;
+    p3.elementLengths[1] = 512;
+    p3.elementLengths[2] = 512;
+    p3.elementLengths[3] = 512;
+    p3.ifExhaustedSuspension = true;
+    p3.validBit = 0b1111;
+    p3.repeatTimes = 1;
+    AscendC::MrgSortSrcList<float> s3;
+    s3.src1 = tmp[0];
+    s3.src2 = tmp[1024];
+    s3.src3 = tmp[2048];
+    s3.src4 = tmp[3072];
+    AscendC::MrgSort<float>(src, s3, p3);
+    AscendC::PipeBarrier<PIPE_V>();
 }
 
 /**
@@ -188,7 +249,7 @@ __aicore__ inline void MergeSort(const LocalTensor<float> &mrgDst, int32_t mrgDs
     AscendC::MrgSort4Info params;
     params.elementLengths[0] = mrgSrcNum;
     params.elementLengths[1] = mrgDstNum;
-    params.ifExhaustedSuspension = false;
+    params.ifExhaustedSuspension = (mrgSrcNum >= mrgDstNum);
     params.validBit = 0b0011;
     params.repeatTimes = 1;
 
@@ -198,13 +259,18 @@ __aicore__ inline void MergeSort(const LocalTensor<float> &mrgDst, int32_t mrgDs
 
     AscendC::MrgSort<float>(tmpTensor, srcList, params);
     AscendC::PipeBarrier<PIPE_V>();
-    // 纯 V 回拷（bit-exact），同 MergeSortVecCopy / VecCopyExact 的教训
     LocalTensor<int32_t> dstI = mrgDst.template ReinterpretCast<int32_t>();
     LocalTensor<int32_t> srcI = tmpTensor.template ReinterpretCast<int32_t>();
     const int32_t copyNum = mrgDstNum * VALUE_AND_INDEX_NUM;
-    for (int32_t off = 0; off < copyNum; off += 64) {
-        AscendC::Adds(dstI[off], srcI[off], 0, 64);
-    }
+        int32_t off = 0;
+        while (off < copyNum) {
+            uint64_t mask = 0;
+            uint8_t repeatTimes = 0;
+            VecRepeatPlan(copyNum - off, mask, repeatTimes);
+            AscendC::Adds(dstI[off], srcI[off], 0, mask, repeatTimes, B32RepeatParams());
+            off += static_cast<int32_t>(repeatTimes) * B32_VEC_ELM_NUM;
+        }
+        AscendC::ResetMask();
     AscendC::PipeBarrier<PIPE_V>();
 }
 
