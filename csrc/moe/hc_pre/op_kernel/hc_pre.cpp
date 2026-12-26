@@ -26,6 +26,8 @@
     #include "lib/matmul_intf.h"
     #include "hc_pre_m_k_split_core.h"
     #include "hc_pre_base.h"
+    #include "hc_pre_prefill_ozaki.h"
+    #include "hc_pre_decode_ozaki.h"
     using namespace HcPre;
 #endif
 
@@ -92,6 +94,32 @@ extern "C" __global__ __aicore__ void hc_pre(GM_ADDR x, GM_ADDR hc_fn, GM_ADDR h
         if (TILING_KEY_IS(0)) {
             GET_TILING_DATA_WITH_STRUCT(HcPreTilingData, tiling_data_in, tiling);
             const HcPreTilingData *__restrict tilingData = &tiling_data_in;
+            if constexpr (AscendC::IsSameType<DTYPE_X, bfloat16_t>::value) {
+                if (tilingData->hcMult == 4 && tilingData->hcMix == 24 && (tilingData->k % 16 == 0) && tilingData->bs > 256) {
+                    if ASCEND_IS_AIC {
+                        HcPre::HcPrePrefillStep0WCast s0;
+                        s0.Process(hc_fn, userWs, tilingData, &pipe);
+                        HcPre::HcPrePrefillStep1Concurrent s1;
+                        s1.Process(x, pre_mix, y, userWs, tilingData, &pipe);
+                        pipe.Destroy();
+                    } else {
+                        HcPre::HcPrePrefillStep0WCast s0;
+                        s0.Process(hc_fn, userWs, tilingData, &pipe);
+                        pipe.Destroy();
+
+                        TPipe pipe1;
+                        HcPre::HcPrePrefillStep1Concurrent s1;
+                        s1.Process(x, pre_mix, y, userWs, tilingData, &pipe1);
+                        pipe1.Destroy();
+
+                        TPipe pipe2;
+                        HcPre::HcPrePrefillStep2Epilogue s2;
+                        s2.Process(x, hc_scale, hc_base, y, post, comb_frag, pre, userWs, tilingData, &pipe2);
+                        pipe2.Destroy();
+                    }
+                    return;
+                }
+            }
             HcPre::HcPreMembaseKSplitCorePart1<DTYPE_X> op;
             op.Init(x, hc_fn, userWs, tilingData, &pipe);
             op.Process();
@@ -107,6 +135,30 @@ extern "C" __global__ __aicore__ void hc_pre(GM_ADDR x, GM_ADDR hc_fn, GM_ADDR h
         } else if (TILING_KEY_IS(1)) {
             GET_TILING_DATA_WITH_STRUCT(HcPreTilingData, tiling_data_in, tiling);
             const HcPreTilingData *__restrict tilingData = &tiling_data_in;
+            if constexpr (AscendC::IsSameType<DTYPE_X, bfloat16_t>::value) {
+                if (tilingData->hcMult == 4 && tilingData->hcMix == 24 && (tilingData->k % 16 == 0) &&
+                    (tilingData->d % 8 == 0) && tilingData->bs >= 1 && tilingData->bs <= 32) {
+                    if ASCEND_IS_AIC {
+                        HcPre::HcPreDecodeStep0WCast s0;
+                        s0.Process(hc_fn, userWs, tilingData, &pipe);
+                        HcPre::HcPreDecodeStep1Concurrent s1;
+                        s1.Process(x, pre_mix, y, userWs, tilingData, &pipe);
+                        pipe.Destroy();
+                    } else {
+                        HcPre::HcPreDecodeStep0WCast s0;
+                        s0.Process(hc_fn, userWs, tilingData, &pipe);
+                        pipe.Destroy();
+
+                        TPipe pipe12;
+                        HcPre::HcPreDecodeStep1Concurrent s1;
+                        s1.Process(x, pre_mix, y, userWs, tilingData, &pipe12);
+                        HcPre::HcPreDecodeStep2Finalize s2;
+                        s2.Process(x, hc_scale, hc_base, y, post, comb_frag, pre, userWs, tilingData, &pipe12);
+                        pipe12.Destroy();
+                    }
+                    return;
+                }
+            }
             HcPre::HcPreMembaseKSplitCorePart1<DTYPE_X> op;
             op.Init(x, hc_fn, userWs, tilingData, &pipe);
             op.Process();
