@@ -10,7 +10,7 @@ import torch
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend.utils import weak_ref_tensors
+from vllm_ascend.utils import super_kernel_scope, weak_ref_tensors
 
 Params = dict[str, Any]
 
@@ -124,12 +124,13 @@ class UpdatableGraph(torch.npu.NPUGraph):
         provider: ParamProvider,
     ) -> None:
         stream = torch.npu.current_stream()
-        event = torch.npu.ExternalEvent()
-        event.wait(stream)
-        event.reset(stream)
-        torch.npu.graph_task_group_begin(stream)
-        operation(**kwargs)
-        handle = torch.npu.graph_task_group_end(stream)
+        with super_kernel_scope(None, enabled=True):
+            event = torch.npu.ExternalEvent()
+            event.wait(stream)
+            event.reset(stream)
+            torch.npu.graph_task_group_begin(stream)
+            operation(**kwargs)
+            handle = torch.npu.graph_task_group_end(stream)
         weak_kwargs = weak_ref_tensors(kwargs)
         provider_index = self.provider_sizes.get(provider, 0)
         self.provider_sizes[provider] = provider_index + 1
