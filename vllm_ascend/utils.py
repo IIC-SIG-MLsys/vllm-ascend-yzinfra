@@ -1635,6 +1635,16 @@ def is_pd_decode_recompute_scheduler_enabled(vllm_config: VllmConfig | None = No
         return False
 
 
+def get_pcp_local_max_num_seqs(vllm_config, max_num_seqs: int) -> int:
+    """Return the per-PCP-rank decode request cap when PCP shards decode requests."""
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if parallel_config is not None and getattr(parallel_config, "pcp_shard_decode_requests", False) is True:
+        pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        if isinstance(pcp_size, int) and pcp_size > 1:
+            return (max_num_seqs + pcp_size - 1) // pcp_size
+    return max_num_seqs
+
+
 def _compute_potential_max_tokens(vllm_config) -> int:
     """Maximal decode token count, pure arithmetic over config.
 
@@ -1646,6 +1656,7 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     scheduler_config = vllm_config.scheduler_config
     speculative_config = vllm_config.speculative_config
     uniform_decode_query_len = 1 if not speculative_config else 1 + speculative_config.num_speculative_tokens
+    local_max_num_seqs = get_pcp_local_max_num_seqs(vllm_config, scheduler_config.max_num_seqs)
 
     # Use max cudagraph capture size if available, otherwise the maximal uniform
     # decode token count.
@@ -1654,7 +1665,7 @@ def _compute_potential_max_tokens(vllm_config) -> int:
             compilation_config.max_cudagraph_capture_size,
             min(
                 scheduler_config.max_num_batched_tokens,
-                scheduler_config.max_num_seqs * uniform_decode_query_len,
+                local_max_num_seqs * uniform_decode_query_len,
             ),
         )
         if potential_max_tokens != compilation_config.max_cudagraph_capture_size:
@@ -1668,7 +1679,7 @@ def _compute_potential_max_tokens(vllm_config) -> int:
                 potential_max_tokens,
             )
     else:
-        potential_max_tokens = min(scheduler_config.max_num_seqs * uniform_decode_query_len, 512)
+        potential_max_tokens = min(local_max_num_seqs * uniform_decode_query_len, 512)
     return potential_max_tokens
 
 

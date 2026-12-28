@@ -2576,12 +2576,16 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
     if max_num_seqs is None:
         return None
 
+    from vllm_ascend.utils import get_pcp_local_max_num_seqs
+
+    local_max_num_seqs = get_pcp_local_max_num_seqs(vllm_config, max_num_seqs)
+
     decode_query_len = 1
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config and speculative_config.num_speculative_tokens:
         decode_query_len += speculative_config.num_speculative_tokens
 
-    return min(max_num_seqs * decode_query_len, 512)
+    return min(local_max_num_seqs * decode_query_len, 512)
 
 
 def _config_deprecated_logging():

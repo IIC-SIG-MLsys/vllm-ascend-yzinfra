@@ -19,6 +19,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
 from vllm_ascend.utils import (
+    get_pcp_local_max_num_seqs,
     get_pcp_profile_num_tokens,
     has_layer_idx,
     is_drafter_moe_model,
@@ -332,7 +333,7 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
                 max((num_reqs * query_len for num_reqs, query_len in target_shapes), default=0),
             )
     else:
-        max_num_tokens = max_num_reqs * uniform_decode_query_len
+        max_num_tokens = get_pcp_local_max_num_seqs(vllm_config, max_num_reqs) * uniform_decode_query_len
     tp_size = vllm_config.parallel_config.tensor_parallel_size
 
     # Use integer arithmetic for ceiling division.
