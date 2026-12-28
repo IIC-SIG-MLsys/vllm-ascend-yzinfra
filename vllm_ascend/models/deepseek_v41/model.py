@@ -1666,6 +1666,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                             head_sizes,
                             slot,
                             checkpoint_layer_id=layer_id,
+                            checkpoint_root=self.engram_weight_root,
                             storage_dtype=storage_dtype,
                             cpu_offload=cpu_offload,
                             deep_ep_offload=deep_ep_offload,

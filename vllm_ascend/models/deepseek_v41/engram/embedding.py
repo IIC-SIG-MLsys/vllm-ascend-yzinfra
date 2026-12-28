@@ -14,9 +14,12 @@ storage and lookup; upstream rank selection and hash gathering are reused:
 
 import json
 import math
+import mmap
+import os
 import weakref
 from collections.abc import Callable
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -47,9 +50,14 @@ from .local_shared_vmm import (
 from .npu import (
     HostUvaBuffer,
     HostUvaBufferCleanupError,
+    PersistentShmUvaBuffer,
     SharedUvaBuffer,
+    align_persist_shm_bytes,
     gather_dequantize_engram_int8,
     gather_dequantize_host_uva,
+    mbind_interleave_all,
+    online_numa_nodes,
+    persistent_engram_shm_dir,
     quantize_engram_rows,
 )
 from .parallel import (
@@ -59,7 +67,7 @@ from .parallel import (
     get_engram_dp_group,
     get_engram_dp_size,
 )
-from .shared_pool import rollback_shared_engram
+from .shared_pool import checkpoint_identity, rollback_shared_engram
 
 if TYPE_CHECKING:
     from .shared_host import HostTableSlice
@@ -132,6 +140,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         shared_pool_identity: str | None = None,
         shared_pool_key: str | None = None,
         checkpoint_layer_id: int | None = None,
+        checkpoint_root: str | Path | None = None,
         dummy: bool = False,
         offload_pool: "EngramOffloadPool | None" = None,
         shared_pool_timeout: int | None = None,
@@ -175,6 +184,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             raise ValueError("Local Engram VMM requires shared CPU offload with INT8/FP32 storage")
         self.layer_hash_index = layer_hash_index
         self.checkpoint_layer_id = checkpoint_layer_id
+        self._checkpoint_root = checkpoint_root
+        self._persistent_shm = False
+        self._persistent_shm_key: str | None = None
         self._shared_group = None
         self._offload_pool = offload_pool
         if not all(in_the_same_node_as(get_tp_group().cpu_group)):
@@ -218,8 +230,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         else:
             self.dp_size = max(get_engram_dp_size(), 1)
         self._engram_dp_group = group
-        self._codes_uva: HostUvaBuffer | SharedUvaBuffer | HostTableSlice | LocalSharedVmmBuffer | None = None
-        self._scales_uva: HostUvaBuffer | SharedUvaBuffer | HostTableSlice | LocalSharedVmmScaleView | None = None
+        self._codes_uva: (
+            HostUvaBuffer | SharedUvaBuffer | PersistentShmUvaBuffer | HostTableSlice | LocalSharedVmmBuffer | None
+        ) = None
+        self._scales_uva: (
+            HostUvaBuffer | SharedUvaBuffer | PersistentShmUvaBuffer | HostTableSlice | LocalSharedVmmScaleView | None
+        ) = None
         # Tensors the online weight update installed; the layerwise replay hands the
         # same objects back, which identifies it for device-resident tables too.
         self._update_payloads: weakref.WeakValueDictionary[int, torch.Tensor] = weakref.WeakValueDictionary()
@@ -290,9 +306,14 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                     if param is not None:
                         set_weight_attrs(param, {"dummy_weight_value": value, SKIP_DUMMY_INIT_ATTR: skip_dummy_init})
             if cpu_offload and remote_reader is None:
+                backing_kind = (
+                    "DeepEP staging"
+                    if deep_ep_offload
+                    else ("persistent-shm" if self._persistent_shm else ("VMM-mapped" if self.local_vmm else "registered"))
+                )
                 logger.info(
                     "Engram table offloaded to %s host memory: %d rows x %d, %.2f GiB per rank",
-                    "DeepEP staging" if deep_ep_offload else ("VMM-mapped" if self.local_vmm else "registered"),
+                    backing_kind,
                     self.part_num_embeddings,
                     self.dim,
                     (
@@ -423,6 +444,57 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 assert codes.scales is not None
                 self._scales_uva = codes.scales
                 return codes.tensor, codes.scales.tensor
+        persist_dir = persistent_engram_shm_dir()
+        if (
+            persist_dir is not None
+            and self.cpu_offload
+            and not dummy
+            and not getattr(self, "edp_row_sharded", False)
+            and self._checkpoint_root is not None
+            and self.checkpoint_layer_id is not None
+            and Path(self._checkpoint_root).is_dir()
+        ):
+            layer_key = f"layers.{self.checkpoint_layer_id}.engram.embed.weight"
+            codes_path, scales_path = self._ensure_persistent_shm_files(
+                persist_dir, Path(self._checkpoint_root), layer_key, quantized
+            )
+            if codes_path is not None:
+                self._codes_uva = PersistentShmUvaBuffer(
+                    codes_path,
+                    codes_shape,
+                    self.storage_dtype,
+                    device,
+                    "_codes_uva",
+                    self,
+                    row_start=self.vocab_start_idx,
+                    checkpoint_layer_id=self.checkpoint_layer_id,
+                )
+                if quantized:
+                    assert scales_path is not None
+                    try:
+                        self._scales_uva = PersistentShmUvaBuffer(
+                            scales_path,
+                            scales_shape,
+                            self.scale_dtype,
+                            device,
+                            "_scales_uva",
+                            self,
+                            row_start=self.vocab_start_idx,
+                            checkpoint_layer_id=self.checkpoint_layer_id,
+                        )
+                    except BaseException as initialization_error:
+                        try:
+                            self._codes_uva.close()
+                        except Exception as cleanup_error:
+                            raise HostUvaBufferCleanupError(
+                                self._codes_uva, initialization_error, cleanup_error
+                            ) from cleanup_error
+                        self._codes_uva = None
+                        self._buffers.pop("_codes_uva_ptrs", None)
+                        raise
+                self._persistent_shm = True
+                self._persistent_shm_key = layer_key
+                return self._codes_uva.tensor, self._scales_uva.tensor if self._scales_uva is not None else None
         self._codes_uva = self._allocate_host_table(codes_shape, self.storage_dtype, device, "_codes_uva")
         if quantized:
             try:
@@ -532,6 +604,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
     def _validate_weight_update_storage(self) -> None:
         """Reject Engram storage backends a weight update cannot write into."""
+        if getattr(self, "_persistent_shm", False):
+            raise NotImplementedError("Engram weight updates are not supported with persistent /dev/shm storage")
         if getattr(self, "local_vmm", False):
             raise NotImplementedError("Engram weight updates are not supported with local VMM storage")
         if getattr(self, "edp_row_sharded", False):
@@ -640,6 +714,16 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             if key != expected:
                 raise ValueError("Shared Engram checkpoint key mismatch")
             return  # The external owner has already loaded and published these rows.
+        if getattr(self, "_persistent_shm", False):
+            if key != self._persistent_shm_key:
+                raise ValueError("Persistent shared-memory Engram checkpoint key mismatch")
+            logger.info(
+                "Engram rows [%d, %d) reused from persistent shm (%s)",
+                self.vocab_start_idx,
+                self.vocab_end_idx,
+                key,
+            )
+            return
         if self._offload_pool is not None:
             error = None
             try:
@@ -706,11 +790,200 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         else:
             parameter.data[offset : offset + len(source)].copy_(source)
 
-    def _load_into_storage(self, model_path, key, chunk_rows) -> None:
-        start, end = self.storage_start_idx, self.storage_end_idx
-        if start == end:
-            return
-        root = Path(model_path)
+    def _ensure_persistent_shm_files(
+        self,
+        persist_dir: Path,
+        root: Path,
+        key: str,
+        quantized: bool,
+        chunk_rows: int = 65536,
+    ) -> tuple[Path | None, Path | None]:
+        """Materialize full-table persistent /dev/shm files once via atomic flock+rename."""
+        identity = checkpoint_identity(root)
+        dtype_tag = str(self.storage_dtype).removeprefix("torch.")
+        stem = f"engram_{identity[:16]}_l{self.checkpoint_layer_id}_{dtype_tag}_{self.num_embeddings}x{self.dim}"
+        codes_path = persist_dir / f"{stem}.codes.bin"
+        scales_path = persist_dir / f"{stem}.scales.bin" if quantized else None
+        meta_path = persist_dir / f"{stem}.ready.json"
+        lock_path = persist_dir / f"{stem}.lock"
+
+        codes_elem = torch.empty((), dtype=self.storage_dtype).element_size()
+        codes_bytes = align_persist_shm_bytes(self.num_embeddings * self.dim * codes_elem)
+        scale_cols = self.dim // self.block_size
+        scales_elem = torch.empty((), dtype=self.scale_dtype).element_size() if quantized else 0
+        scales_bytes = align_persist_shm_bytes(self.num_embeddings * scale_cols * scales_elem) if quantized else 0
+        numa_nodes = online_numa_nodes()
+        allow_single_numa = os.getenv("VLLM_ASCEND_ENGRAM_ALLOW_SINGLE_NUMA", "0").strip() in ("1", "true", "yes")
+
+        expected_meta = {
+            "version": 3,
+            "alignment": align_persist_shm_bytes(1),
+            "numa_interleave": True,
+            "numa_nodes": numa_nodes,
+            "identity": identity,
+            "key": key,
+            "num_embeddings": self.num_embeddings,
+            "dim": self.dim,
+            "block_size": self.block_size,
+            "storage_dtype": str(self.storage_dtype),
+            "scale_dtype": str(self.scale_dtype) if quantized else None,
+            "codes_bytes": codes_bytes,
+            "scales_bytes": scales_bytes,
+        }
+
+        def is_ready() -> bool:
+            if not meta_path.is_file() or not codes_path.is_file():
+                return False
+            if codes_path.stat().st_size != codes_bytes:
+                return False
+            if scales_path is not None and (not scales_path.is_file() or scales_path.stat().st_size != scales_bytes):
+                return False
+            try:
+                return json.loads(meta_path.read_text()) == expected_meta
+            except (OSError, ValueError):
+                return False
+
+        if is_ready():
+            logger.info("Persistent Engram cache HIT for layer=%s (%s)", self.checkpoint_layer_id, codes_path)
+            return codes_path, scales_path
+
+        persist_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if is_ready():
+                logger.info("Persistent Engram cache HIT after wait for layer=%s", self.checkpoint_layer_id)
+                return codes_path, scales_path
+
+            started = monotonic()
+            pid = os.getpid()
+            tmp_codes = persist_dir / f"{stem}.codes.tmp.{pid}"
+            tmp_scales = persist_dir / f"{stem}.scales.tmp.{pid}" if quantized else None
+            tmp_meta = persist_dir / f"{stem}.ready.tmp.{pid}"
+            c_fd = s_fd = None
+            c_mm = s_mm = None
+            try:
+                c_fd = os.open(tmp_codes, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
+                os.ftruncate(c_fd, codes_bytes)
+                c_mm = mmap.mmap(c_fd, codes_bytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+                try:
+                    c_mm.madvise(mmap.MADV_HUGEPAGE, 0, codes_bytes)
+                except (AttributeError, OSError) as exc:
+                    logger.warning("madvise(MADV_HUGEPAGE) failed on persistent codes writer: %s", exc)
+                codes_interleaved = mbind_interleave_all(c_mm, codes_bytes)
+                scales_interleaved = True
+                scales_view = None
+                if quantized:
+                    assert tmp_scales is not None
+                    s_fd = os.open(tmp_scales, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
+                    os.ftruncate(s_fd, scales_bytes)
+                    s_mm = mmap.mmap(s_fd, scales_bytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+                    try:
+                        s_mm.madvise(mmap.MADV_HUGEPAGE, 0, scales_bytes)
+                    except (AttributeError, OSError) as exc:
+                        logger.warning("madvise(MADV_HUGEPAGE) failed on persistent scales writer: %s", exc)
+                    scales_interleaved = mbind_interleave_all(s_mm, scales_bytes)
+                if not (codes_interleaved and scales_interleaved) and len(numa_nodes) > 1 and not allow_single_numa:
+                    logger.warning(
+                        "2 MiB-striped NUMA prefault failed on multi-NUMA host (nodes=%s); falling back to "
+                        "stock SharedUvaBuffer for layer=%s to avoid single-NUMA Engram bottleneck "
+                        "(set VLLM_ASCEND_ENGRAM_ALLOW_SINGLE_NUMA=1 to force persistent shm).",
+                        numa_nodes,
+                        self.checkpoint_layer_id,
+                    )
+                    c_mm.close()
+                    c_mm = None
+                    os.close(c_fd)
+                    c_fd = None
+                    if s_mm is not None:
+                        s_mm.close()
+                        s_mm = None
+                    if s_fd is not None:
+                        os.close(s_fd)
+                        s_fd = None
+                    for p in (tmp_codes, tmp_scales, tmp_meta):
+                        if p is not None and p.exists():
+                            try:
+                                p.unlink()
+                            except OSError:
+                                pass
+                    return None, None
+                codes_view = torch.frombuffer(
+                    c_mm, dtype=self.storage_dtype, count=self.num_embeddings * self.dim
+                ).reshape(self.num_embeddings, self.dim)
+                if quantized:
+                    assert s_mm is not None
+                    scales_view = torch.frombuffer(
+                        s_mm, dtype=self.scale_dtype, count=self.num_embeddings * scale_cols
+                    ).reshape(self.num_embeddings, scale_cols)
+
+                self._stream_checkpoint_rows(root, key, 0, self.num_embeddings, codes_view, scales_view, chunk_rows)
+                del codes_view, scales_view
+                c_mm.close()
+                c_mm = None
+                os.close(c_fd)
+                c_fd = None
+                if s_mm is not None:
+                    s_mm.close()
+                    s_mm = None
+                if s_fd is not None:
+                    os.close(s_fd)
+                    s_fd = None
+
+                os.replace(tmp_codes, codes_path)
+                if tmp_scales is not None and scales_path is not None:
+                    os.replace(tmp_scales, scales_path)
+                tmp_meta.write_text(json.dumps(expected_meta, sort_keys=True))
+                os.replace(tmp_meta, meta_path)
+                logger.info(
+                    "Persistent Engram cache POPULATED for layer=%s in %.2fs (numa_interleave=%s, nodes=%s, %s)",
+                    self.checkpoint_layer_id,
+                    monotonic() - started,
+                    codes_interleaved and scales_interleaved,
+                    numa_nodes,
+                    codes_path,
+                )
+            except BaseException:
+                if c_mm is not None:
+                    c_mm.close()
+                if c_fd is not None:
+                    os.close(c_fd)
+                if s_mm is not None:
+                    s_mm.close()
+                if s_fd is not None:
+                    os.close(s_fd)
+                for p in (tmp_codes, tmp_scales, tmp_meta):
+                    if p is not None and p.exists():
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+                raise
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        return codes_path, scales_path
+
+    def _stream_checkpoint_rows(
+        self,
+        root: Path,
+        key: str,
+        start: int,
+        end: int,
+        codes_dst: torch.Tensor,
+        scales_dst: torch.Tensor | None,
+        chunk_rows: int,
+        *,
+        codes_buf=None,
+        scales_buf=None,
+    ) -> None:
         scale_key = key.removesuffix(".weight") + ".scale"
         index = self._checkpoint_index(root, key)
         with torch.device("cpu"), safe_open(root / index[key], framework="pt", device="cpu") as file:
@@ -718,16 +991,17 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             source_start = max(start, 0)
             source_end = min(end, tensor.get_shape()[0])
             source_dtype = tensor.get_dtype()
-            if self.weight.dtype == torch.bfloat16:
-                if tensor.get_dtype() != "BF16":
+            if codes_dst.dtype == torch.bfloat16:
+                if source_dtype != "BF16":
                     raise ValueError(f"{key}: expected BF16 source for BF16 storage")
                 for chunk_start in range(source_start, source_end, chunk_rows):
                     stop = min(chunk_start + chunk_rows, source_end)
                     offset = chunk_start - start
-                    self.weight.data[offset : offset + stop - chunk_start].copy_(tensor[chunk_start:stop])
-            elif self.weight.dtype == torch.float8_e4m3fn:
+                    codes_dst[offset : offset + stop - chunk_start].copy_(tensor[chunk_start:stop])
+            elif codes_dst.dtype == torch.float8_e4m3fn:
                 if source_dtype not in ("F8_E4M3", "F8_E4M3FN"):
                     raise ValueError(f"{key}: expected MXFP8 source for MXFP8 storage")
+                assert scales_dst is not None
                 with safe_open(root / index[scale_key], framework="pt", device="cpu") as sf:
                     scale = sf.get_slice(scale_key)
                     if scale.get_dtype() != "F8_E8M0":
@@ -738,23 +1012,19 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                         target_end = offset + stop - chunk_start
                         # Preserve the checkpoint bits; uint8 scales hold the
                         # E8M0 exponent, not a numerically cast integer value.
-                        self.weight.data[offset:target_end].view(torch.uint8).copy_(
-                            tensor[chunk_start:stop].view(torch.uint8)
-                        )
-                        self.weight_scale_inv.data[offset:target_end].copy_(scale[chunk_start:stop].view(torch.uint8))
+                        codes_dst[offset:target_end].view(torch.uint8).copy_(tensor[chunk_start:stop].view(torch.uint8))
+                        scales_dst[offset:target_end].copy_(scale[chunk_start:stop].view(torch.uint8))
             elif source_dtype in ("I8", "INT8"):
+                assert scales_dst is not None
                 with safe_open(root / index[scale_key], framework="pt", device="cpu") as sf:
                     scale = sf.get_slice(scale_key)
                     for chunk_start in range(source_start, source_end, chunk_rows):
                         stop = min(chunk_start + chunk_rows, source_end)
                         offset = chunk_start - start
-                        self._store_rows(
-                            self.weight, getattr(self, "_codes_uva", None), offset, tensor[chunk_start:stop]
-                        )
-                        self._store_rows(
-                            self.weight_scale_inv, getattr(self, "_scales_uva", None), offset, scale[chunk_start:stop]
-                        )
+                        self._store_rows(codes_dst, codes_buf, offset, tensor[chunk_start:stop])
+                        self._store_rows(scales_dst, scales_buf, offset, scale[chunk_start:stop])
             elif source_dtype in ("F8_E4M3", "F8_E4M3FN"):
+                assert scales_dst is not None
                 # Older devices use INT8/FP32 storage. Decode the checkpoint's
                 # E8M0 group-32 scales before requantizing; A5 takes the native
                 # bit-preserving load path above.
@@ -767,16 +1037,34 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                         group_scales = scale[chunk_start:stop].float()
                         values = (values.unflatten(-1, (-1, self.block_size)) * group_scales.unsqueeze(-1)).flatten(-2)
                         codes, scales = quantize_engram_rows(values)
-                        self._store_rows(self.weight, getattr(self, "_codes_uva", None), offset, codes)
-                        self._store_rows(self.weight_scale_inv, getattr(self, "_scales_uva", None), offset, scales)
+                        self._store_rows(codes_dst, codes_buf, offset, codes)
+                        self._store_rows(scales_dst, scales_buf, offset, scales)
             else:
+                assert scales_dst is not None
                 for chunk_start in range(source_start, source_end, chunk_rows):
                     stop = min(chunk_start + chunk_rows, source_end)
                     offset = chunk_start - start
                     codes, scales = quantize_engram_rows(tensor[chunk_start:stop].to(torch.float32))
-                    self._store_rows(self.weight, getattr(self, "_codes_uva", None), offset, codes)
-                    self._store_rows(self.weight_scale_inv, getattr(self, "_scales_uva", None), offset, scales)
-        logger.info("Engram rows [%d, %d) loaded from %s", start, end, index[key])
+                    self._store_rows(codes_dst, codes_buf, offset, codes)
+                    self._store_rows(scales_dst, scales_buf, offset, scales)
+
+    def _load_into_storage(self, model_path, key, chunk_rows) -> None:
+        start, end = self.storage_start_idx, self.storage_end_idx
+        if start == end:
+            return
+        root = Path(model_path)
+        self._stream_checkpoint_rows(
+            root,
+            key,
+            start,
+            end,
+            self.weight.data,
+            self.weight_scale_inv.data if self.weight_scale_inv is not None else None,
+            chunk_rows,
+            codes_buf=getattr(self, "_codes_uva", None),
+            scales_buf=getattr(self, "_scales_uva", None),
+        )
+        logger.info("Engram rows [%d, %d) loaded from %s", start, end, self._checkpoint_index(root, key)[key])
 
     def embed_gathered(
         self, gathered: torch.Tensor, num_tokens: int, *, cpu_ids=None, local_values=None

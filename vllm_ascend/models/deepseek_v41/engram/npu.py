@@ -12,8 +12,11 @@ copy nor a host-side gather.
 import ctypes
 import logging
 import mmap
+import os
+import platform
 from functools import cache
 from multiprocessing import shared_memory
+from pathlib import Path
 from time import monotonic
 from typing import cast
 from unittest.mock import patch
@@ -37,6 +40,154 @@ def _madvise_hugepage(shm: shared_memory.SharedMemory, size: int) -> None:
         cast(mmap.mmap, shm.buf.obj).madvise(mmap.MADV_HUGEPAGE, 0, size)
     except (AttributeError, OSError) as exc:
         logger.warning("madvise(MADV_HUGEPAGE) failed for shared Engram: %s", exc)
+
+
+# 2 MiB alignment satisfies both A3/CANN 64 KiB alignment and Linux PMD 2 MiB
+# ShmemHugePages boundaries so non-zero TP slices remain hugepage-backed.
+PERSIST_SHM_ALIGNMENT = max(mmap.PAGESIZE, 2 * 1024 * 1024)
+
+
+def persistent_engram_shm_dir() -> Path | None:
+    """Return the configured persistent /dev/shm Engram cache dir, or None."""
+    raw = os.getenv("VLLM_ASCEND_ENGRAM_PERSIST_SHM_DIR")
+    if raw is None:
+        return None
+    val = raw.strip()
+    if not val or val.lower() in ("0", "false", "no", "off"):
+        return None
+    if val.lower() in ("1", "true", "yes", "on"):
+        return Path("/dev/shm/vllm_ascend_engram_cache")
+    return Path(val)
+
+
+def align_persist_shm_bytes(size: int) -> int:
+    return (size + PERSIST_SHM_ALIGNMENT - 1) // PERSIST_SHM_ALIGNMENT * PERSIST_SHM_ALIGNMENT
+
+
+def online_numa_nodes() -> list[int]:
+    """Return sorted list of online NUMA node IDs from sysfs (fallback [0])."""
+    try:
+        raw = Path("/sys/devices/system/node/online").read_text().strip()
+    except OSError:
+        return [0]
+    nodes: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            nodes.extend(range(int(lo), int(hi) + 1))
+        else:
+            nodes.append(int(part))
+    return sorted(set(nodes)) if nodes else [0]
+
+
+def mbind_interleave_all(mm: mmap.mmap, size: int) -> bool:
+    """Strictly stripe a freshly mmapped /dev/shm region across all online NUMA nodes at 2 MiB THP granularity.
+
+    NOTE: On Linux tmpfs with 2 MiB THP (MADV_HUGEPAGE + huge=advise), mbind(MPOL_INTERLEAVE)
+    hashes pgoff % nr_nodes where 2 MiB = 512 4 KiB pages (512 % 2 == 0 and 512 % 4 == 0),
+    collapsing ~90%+ of 2 MiB hugepages onto NUMA node 0. Binding worker threads per NUMA node
+    via SYS_set_mempolicy(MPOL_BIND) and prefaulting 2 MiB stripes round-robin produces zero VMA
+    splits and exact 1:1:...:1 balance across all DDR controllers.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    nodes = online_numa_nodes()
+    if len(nodes) <= 1 or size <= 0:
+        return True
+    arch = platform.machine()
+    sys_set_mempolicy = {"aarch64": 237, "x86_64": 238}.get(arch)
+    if sys_set_mempolicy is None:
+        logger.warning("mbind_interleave_all: unsupported arch %s for SYS_set_mempolicy", arch)
+        return False
+
+    mpol_default = 0
+    mpol_bind = 2
+    madv_populate_write = 23
+    stripe_bytes = 2 << 20  # 2 MiB THP stripe
+    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    max_node = max(nodes)
+    nwords = (max_node // word_bits) + 1
+    maxnode_arg = ctypes.c_ulong(max_node + 2)
+
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        libc.madvise.restype = ctypes.c_int
+        buf = ctypes.c_char.from_buffer(mm)
+        addr = ctypes.addressof(buf)
+        del buf
+
+        n_nodes = len(nodes)
+        sub_workers = 2 if size >= (n_nodes * 4 * stripe_bytes) else 1
+
+        def _fault_slice(arg: tuple[int, int, int]) -> None:
+            node_idx, node, sub_idx = arg
+            mask = (ctypes.c_ulong * nwords)()
+            mask[node // word_bits] |= 1 << (node % word_bits)
+            ctypes.set_errno(0)
+            rc = libc.syscall(
+                ctypes.c_long(sys_set_mempolicy),
+                ctypes.c_int(mpol_bind),
+                ctypes.byref(mask),
+                maxnode_arg,
+            )
+            if rc != 0:
+                raise OSError(ctypes.get_errno(), f"set_mempolicy(MPOL_BIND, node={node}) failed")
+            try:
+                off = (node_idx + sub_idx * n_nodes) * stripe_bytes
+                step = (n_nodes * sub_workers) * stripe_bytes
+                while off < size:
+                    ln = min(stripe_bytes, size - off)
+                    ctypes.set_errno(0)
+                    r = libc.madvise(
+                        ctypes.c_void_p(addr + off), ctypes.c_size_t(ln), ctypes.c_int(madv_populate_write)
+                    )
+                    if r != 0:
+                        err = ctypes.get_errno()
+                        # Fallback if kernel lacks MADV_POPULATE_WRITE (EINVAL=22): touch every 4 KiB page.
+                        if err == 22:
+                            page_off = 0
+                            while page_off < ln:
+                                ctypes.c_char.from_address(addr + off + page_off).value = b"\x00"
+                                page_off += 4096
+                        else:
+                            raise OSError(err, f"madvise(MADV_POPULATE_WRITE) failed at off={off}")
+                    off += step
+            finally:
+                libc.syscall(
+                    ctypes.c_long(sys_set_mempolicy),
+                    ctypes.c_int(mpol_default),
+                    None,
+                    ctypes.c_ulong(0),
+                )
+
+        tasks = [(ni, node, si) for ni, node in enumerate(nodes) for si in range(sub_workers)]
+        with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+            list(ex.map(_fault_slice, tasks))
+
+        hex_addr = f"{addr:x}"
+        numa_line = ""
+        try:
+            with open("/proc/self/numa_maps") as nm:
+                for line in nm:
+                    if line.startswith(hex_addr + " "):
+                        numa_line = line.strip()
+                        break
+        except OSError:
+            pass
+        logger.info(
+            "Engram 2MB-striped NUMA prefault done (nodes=%s, size=%.2f GiB): %s",
+            nodes,
+            size / (1 << 30),
+            numa_line or "numa_maps unavailable",
+        )
+        return True
+    except OSError as exc:
+        logger.warning("Engram 2MB-striped NUMA prefault failed: %s", exc)
+        return False
 
 
 def engram_cpu_offload(vllm_config) -> bool:
@@ -498,3 +649,133 @@ class SharedUvaBuffer:
         if self.shm is not None:
             self.shm.close()
             self.shm = None
+
+
+class PersistentShmUvaBuffer:
+    """Persistent /dev/shm host backing registered into CANN per process.
+
+    Maps only ``[row_start, row_start + rows)`` from a full-table persistent
+    file using 2 MiB-aligned mmap offsets so any TP/DP/PCP topology reuses the
+    exact same /dev/shm backing with zero extra resident processes and zero
+    checkpoint reload copy on restart.
+    """
+
+    def __init__(
+        self,
+        path: Path | str,
+        shape,
+        dtype,
+        device,
+        buffer_name: str,
+        module,
+        *,
+        row_start: int = 0,
+        checkpoint_layer_id: int | None = None,
+    ):
+        self.lib = _host_library()
+        self.path = Path(path)
+        self._fd: int | None = None
+        self._mm: mmap.mmap | None = None
+        self.tensor = None
+        self.ptrs = None
+        self.pointer = ctypes.c_void_p()
+
+        rows = int(shape[0])
+        row_elements = int(torch.Size(shape[1:]).numel())
+        self.row_bytes = row_elements * torch.empty((), dtype=dtype).element_size()
+        if row_start < 0 or rows <= 0:
+            raise ValueError(f"Invalid persistent Engram slice: row_start={row_start}, rows={rows}")
+        byte_start = row_start * self.row_bytes
+        byte_len = rows * self.row_bytes
+        map_offset = (byte_start // PERSIST_SHM_ALIGNMENT) * PERSIST_SHM_ALIGNMENT
+        head_pad = byte_start - map_offset
+        desired_len = align_persist_shm_bytes(head_pad + byte_len)
+
+        try:
+            self._fd = os.open(self.path, os.O_RDWR)
+            file_size = os.fstat(self._fd).st_size
+            if map_offset + head_pad + byte_len > file_size:
+                raise ValueError(
+                    f"Persistent Engram file {self.path} too small ({file_size}B) for "
+                    f"slice [{byte_start}, {byte_start + byte_len})"
+                )
+            map_len = min(desired_len, file_size - map_offset)
+            self._mm = mmap.mmap(
+                self._fd,
+                map_len,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=map_offset,
+            )
+            try:
+                self._mm.madvise(mmap.MADV_HUGEPAGE, 0, map_len)
+            except (AttributeError, OSError) as exc:
+                logger.warning("madvise(MADV_HUGEPAGE) failed for persistent Engram: %s", exc)
+
+            base_buf = ctypes.c_char.from_buffer(self._mm)
+            address_of_mapping = ctypes.c_void_p(ctypes.addressof(base_buf))
+            del base_buf
+
+            flags = DeviceOperator.host_register_flags()
+            log_registration = checkpoint_layer_id is not None and logger.isEnabledFor(logging.INFO)
+            if log_registration:
+                table = buffer_name.removeprefix("_").removesuffix("_uva")
+                registration = (
+                    f"layer={checkpoint_layer_id} table={table} rows=[{row_start},{row_start + rows}) "
+                    f"map_bytes={map_len} path={self.path}"
+                )
+                logger.info("Persistent Engram registration start %s", registration)
+                started = monotonic()
+            rc = self.lib.aclrtHostRegisterV2(address_of_mapping, map_len, flags)
+            if not rc:
+                self.pointer = address_of_mapping
+            if log_registration:
+                logger.info(
+                    "Persistent Engram registration end %s elapsed=%.6fs rc=%d",
+                    registration,
+                    monotonic() - started,
+                    rc,
+                )
+            if rc:
+                raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={map_len}")
+            address = ctypes.c_void_p()
+            rc = self.lib.aclrtHostGetDevicePointer(self.pointer, ctypes.byref(address), 0)
+            if rc:
+                raise RuntimeError(f"aclrtHostGetDevicePointer failed: rc={rc}")
+            self.tensor = torch.frombuffer(
+                self._mm, dtype=dtype, count=rows * row_elements, offset=head_pad
+            ).reshape(shape)
+            device_base = address.value + head_pad
+            self.ptrs = torch.tensor(
+                [device_base + start * self.row_bytes for start in range(0, rows, CHUNK_ROWS)],
+                dtype=torch.int64,
+                device=device,
+            )
+            module.register_buffer(f"{buffer_name}_ptrs", self.ptrs, persistent=False)
+        except Exception as initialization_error:
+            ptrs_name = f"{buffer_name}_ptrs"
+            if self.ptrs is not None and getattr(module, ptrs_name, None) is self.ptrs:
+                delattr(module, ptrs_name)
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
+            raise
+
+    def close(self) -> None:
+        """Unregister and unmap this process's view without unlinking the persistent file."""
+        if self.pointer is not None and self.pointer.value:
+            if self.ptrs is not None and self.ptrs.device.type == "npu":
+                torch.npu.synchronize()
+            rc = self.lib.aclrtHostUnregister(self.pointer)
+            if rc:
+                raise RuntimeError(f"aclrtHostUnregister failed for persistent Engram: rc={rc}")
+        self.pointer = ctypes.c_void_p()
+        self.tensor = None
+        self.ptrs = None
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
