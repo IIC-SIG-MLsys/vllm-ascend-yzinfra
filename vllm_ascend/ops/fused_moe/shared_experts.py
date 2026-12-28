@@ -38,7 +38,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
-from vllm_ascend.ops.activation import AscendSiluAndMul
+from vllm_ascend.ops.activation import AscendSiluAndMul, AscendSiluAndMulWithClamp
 from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
@@ -1340,7 +1340,10 @@ class AscendSharedExperts:
             return False
 
         # Lazy import: the quantization module imports routed/shared MoE code.
-        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
+            AscendW8A8MXFP8DSDynamicLinearMethod,
+            AscendW8A8MXFP8DynamicLinearMethod,
+        )
 
         down_proj = self.layer.down_proj
         scheme = getattr(getattr(down_proj, "quant_method", None), "quant_method", None)
@@ -1355,10 +1358,18 @@ class AscendSharedExperts:
             scheme = block_mx
         # Prepared input bypasses the scheme's input padding and quantization.
         # Limit fusion to the existing kernel's BF16/default-MX contract.
+        act_fn = self.layer.act_fn
+        act_supported = (type(act_fn) is AscendSiluAndMul and self.swiglu_limit == 0.0) or (
+            block_mx is None
+            and type(act_fn) is AscendSiluAndMulWithClamp
+            and getattr(act_fn, "alpha", 1.0) == 1.0
+            and getattr(act_fn, "beta", 0.0) == 0.0
+            and getattr(act_fn, "swiglu_limit", None) == self.swiglu_limit
+            and self.swiglu_limit >= 0.0
+        )
         return (
-            type(scheme) is AscendW8A8MXFP8DynamicLinearMethod
-            and type(self.layer.act_fn) is AscendSiluAndMul
-            and self.swiglu_limit == 0.0
+            type(scheme) in (AscendW8A8MXFP8DynamicLinearMethod, AscendW8A8MXFP8DSDynamicLinearMethod)
+            and act_supported
             and scheme.dynamic_mx_quant_scale_alg == 0
             and scheme.group_size == MXFP8_ACTIVATION_GROUP_SIZE
             and not any(getattr(down_proj, "mxfp8_tp_padding", (0, 0)))
@@ -1390,7 +1401,7 @@ class AscendSharedExperts:
                 group_index=None,
                 dst_type=torch.float8_e4m3fn,
                 quant_mode=SWIGLU_MX_QUANT_MODE,
-                clamp_value=0.0,
+                clamp_value=self.swiglu_limit,
             )
             return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
 

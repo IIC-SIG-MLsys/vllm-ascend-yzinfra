@@ -56,10 +56,24 @@ class TestSharedMXFPActivation(unittest.TestCase):
         ]
         self.quant = QuantType
         self.activation_cls = type("AscendSiluAndMul", (), {})
+        self.clamped_activation_cls = type(
+            "AscendSiluAndMulWithClamp",
+            (),
+            {
+                "__init__": lambda self, swiglu_limit=10.0, alpha=1.0, beta=0.0: (
+                    setattr(self, "swiglu_limit", swiglu_limit),
+                    setattr(self, "alpha", alpha),
+                    setattr(self, "beta", beta),
+                )
+                and None
+            },
+        )
         self.scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {"input_quant_key": lambda self: None})
+        self.ds_scheme_cls = type("AscendW8A8MXFP8DSDynamicLinearMethod", (self.scheme_cls,), {})
         self.block_scheme_cls = type("AscendFp8BlockLinearMethod", (), {})
         scheme_module = ModuleType("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8")
         setattr(scheme_module, self.scheme_cls.__name__, self.scheme_cls)
+        setattr(scheme_module, self.ds_scheme_cls.__name__, self.ds_scheme_cls)
         block_module = ModuleType("vllm_ascend.quantization.methods.w8a8.fp8_block")
         setattr(block_module, self.block_scheme_cls.__name__, self.block_scheme_cls)
         patcher = patch.dict(
@@ -88,6 +102,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "PreparedLinearInput": self.prepared_cls,
             "has_lora": bool,
             "AscendSiluAndMul": self.activation_cls,
+            "AscendSiluAndMulWithClamp": self.clamped_activation_cls,
             "F": SimpleNamespace(sigmoid=lambda x: x),
             "logger": Mock(),
             "as_quantized_activation": lambda x, key: None,
@@ -455,6 +470,56 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.assertEqual(qmm.call_args.kwargs["pertoken_scale"], "scale")
         self.assertEqual(qmm.call_args.kwargs["output_dtype"], "bf16")
         self.assertEqual(qmm.call_args.kwargs["group_sizes"], [1, 1, 32])
+
+    def test_clamped_swiglu_fuses_with_matching_limit_and_default_alpha_beta(self):
+        self.executor.swiglu_limit = 10.0
+        self.executor.layer.act_fn = self.clamped_activation_cls(swiglu_limit=10.0, alpha=1.0, beta=0.0)
+        self.assertEqual(self.run_mlp(), 7)
+        self.fused.assert_called_once_with(
+            self.gate_up, topk_weight=None, group_index=None, dst_type="fp8", quant_mode=2, clamp_value=10.0
+        )
+        self.executor.apply_activation.assert_not_called()
+
+    def test_clamped_swiglu_falls_back_on_non_default_alpha_beta_or_mismatch(self):
+        for act_fn in (
+            self.clamped_activation_cls(swiglu_limit=10.0, alpha=1.702, beta=0.0),
+            self.clamped_activation_cls(swiglu_limit=10.0, alpha=1.0, beta=1.0),
+            self.clamped_activation_cls(swiglu_limit=7.0, alpha=1.0, beta=0.0),
+        ):
+            with self.subTest(act_fn=vars(act_fn)):
+                self.fused.reset_mock()
+                self.executor.apply_activation.reset_mock()
+                self.executor.swiglu_limit = 10.0
+                self.executor.layer.act_fn = act_fn
+                self.assertEqual(self.run_mlp(), 7)
+                self.fused.assert_not_called()
+                self.executor.apply_activation.assert_called_once_with(self.gate_up)
+
+    def test_ds_mxfp8_subclass_clamped_swiglu_fuses(self):
+        ds_scheme = self.ds_scheme_cls()
+        ds_scheme.dynamic_mx_quant_scale_alg = 0
+        ds_scheme.group_size = 32
+        self.executor.layer.down_proj.quant_method.quant_method = ds_scheme
+        self.executor.swiglu_limit = 10.0
+        self.executor.layer.act_fn = self.clamped_activation_cls(swiglu_limit=10.0, alpha=1.0, beta=0.0)
+        self.assertEqual(self.run_mlp(), 7)
+        self.fused.assert_called_once_with(
+            self.gate_up, topk_weight=None, group_index=None, dst_type="fp8", quant_mode=2, clamp_value=10.0
+        )
+        self.executor.apply_activation.assert_not_called()
+
+    def test_block_fp8_does_not_fuse_clamped_swiglu(self):
+        block_scheme = self.block_scheme_cls()
+        block_scheme.use_mxfp8 = True
+        block_scheme.mxfp8_method = self.executor.layer.down_proj.quant_method.quant_method
+        self.executor.enable_block_fp8_swiglu_mx = True
+        self.executor.layer.down_proj.quant_method.quant_method = block_scheme
+        self.executor.swiglu_limit = 10.0
+        self.executor.layer.act_fn = self.clamped_activation_cls(swiglu_limit=10.0, alpha=1.0, beta=0.0)
+        self.assertEqual(self.run_mlp(), 7)
+        self.fused_block.assert_not_called()
+        self.fused.assert_not_called()
+        self.executor.apply_activation.assert_called_once_with(self.gate_up)
 
 
 if __name__ == "__main__":
